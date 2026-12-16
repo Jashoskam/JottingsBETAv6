@@ -1492,9 +1492,11 @@ html.light .markmap-foreign * {
   color: #0f172a !important;
 }
 
-/* White PNG monogram/wordmark logos inside non-AppLogo containers */
-html.light img[src*="jottinglabs-monogram-white"],
-html.light img[src*="jottinglabs-wordmark-white"] {
+/* White PNG monogram/wordmark logos inside non-AppLogo containers (preserve dark-surface logos) */
+html.light :not([data-logo-theme="dark"]) > img[src*="jottinglabs-monogram-white"],
+html.light :not([data-logo-theme="dark"]) > img[src*="jottinglabs-wordmark-white"],
+html.light img[src*="jottinglabs-monogram-white"]:not([data-logo-theme="dark"] img),
+html.light img[src*="jottinglabs-wordmark-white"]:not([data-logo-theme="dark"] img) {
   filter: brightness(0);
 }
 

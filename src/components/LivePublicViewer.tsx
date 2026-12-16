@@ -454,7 +454,7 @@ export const LivePublicViewer: React.FC<LivePublicViewerProps> = ({
             className="inline-flex items-center hover:opacity-85 transition-opacity cursor-pointer shrink-0"
             aria-label="JottingLabs home"
           >
-            <AppLogo variant="wordmark" size="sm" />
+            <AppLogo variant="wordmark" size="sm" theme={isLight ? 'light' : 'dark'} />
           </button>
 
           <span className="hidden sm:inline-block h-4 w-px bg-slate-200 dark:bg-white/[0.12]" />

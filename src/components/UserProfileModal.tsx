@@ -277,10 +277,29 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Publish Workspace custom descriptions, context mode & custom selected doc IDs
+  // Publish Workspace custom descriptions, context mode & custom selected doc IDs (persisted per user in localStorage)
+  const wsContextPrefsStorageKey = `jotting_profile_ws_context_prefs_v1_${user?.id || 'me'}`;
   const [wsDescMap, setWsDescMap] = useState<Record<string, string>>({});
-  const [wsContextModeMap, setWsContextModeMap] = useState<Record<string, LiveWorkspaceContextMode>>({});
-  const [wsCustomDocIdsMap, setWsCustomDocIdsMap] = useState<Record<string, string[]>>({});
+  const [wsContextModeMap, setWsContextModeMap] = useState<Record<string, LiveWorkspaceContextMode>>(() => {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    try {
+      const raw = window.localStorage.getItem(wsContextPrefsStorageKey);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed?.modes && typeof parsed.modes === 'object' ? parsed.modes : {};
+    } catch {
+      return {};
+    }
+  });
+  const [wsCustomDocIdsMap, setWsCustomDocIdsMap] = useState<Record<string, string[]>>(() => {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    try {
+      const raw = window.localStorage.getItem(wsContextPrefsStorageKey);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed?.customDocIds && typeof parsed.customDocIds === 'object' ? parsed.customDocIds : {};
+    } catch {
+      return {};
+    }
+  });
   const [jottingSearch, setJottingSearch] = useState('');
 
   // Explore live community feed
@@ -300,12 +319,37 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const raw = window.localStorage.getItem(wsContextPrefsStorageKey);
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (parsed?.modes && typeof parsed.modes === 'object') {
+          setWsContextModeMap(parsed.modes);
+        }
+        if (parsed?.customDocIds && typeof parsed.customDocIds === 'object') {
+          setWsCustomDocIdsMap(parsed.customDocIds);
+        }
+      }
+    } catch {}
     const requestedTab =
       initialTab === 'explore' && !LIVE_PUBLISHING_ENABLED ? 'profile' : initialTab;
     setActiveTab(canPublishLive ? requestedTab : 'profile');
     setFeedback(null);
     setIsEditingProfile(false);
-  }, [isOpen, initialTab, canPublishLive]);
+  }, [isOpen, initialTab, canPublishLive, wsContextPrefsStorageKey]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    try {
+      window.localStorage.setItem(
+        wsContextPrefsStorageKey,
+        JSON.stringify({
+          modes: wsContextModeMap,
+          customDocIds: wsCustomDocIdsMap,
+        })
+      );
+    } catch {}
+  }, [wsContextPrefsStorageKey, wsContextModeMap, wsCustomDocIdsMap]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -544,6 +588,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       description: wsDescMap[ws.id] ?? ws.description ?? '',
       themeAccent: profile?.accentColor || 'indigo',
       contextMode,
+      contextDocIds: wsContextIds,
       selectedDocIds: contextMode === 'custom' ? customDocIds : undefined,
     });
     setBusyKey(null);
@@ -1753,7 +1798,13 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                                     onClick={() =>
                                       setWsCustomDocIdsMap((prev) => ({
                                         ...prev,
-                                        [ws.id]: wsAllDocs.map((d) => d.id),
+                                        [ws.id]: resolveLiveWorkspaceDocuments({
+                                          workspaceId: ws.id,
+                                          fallbackWorkspaceId: workspaces[0]?.id,
+                                          allDocuments: activeDocs,
+                                          contextMode: 'all',
+                                          workspaceContextDocIds: wsContextIds,
+                                        }).map((d) => d.id),
                                       }))
                                     }
                                     className="text-slate-600 dark:text-slate-300 hover:underline font-medium cursor-pointer"
@@ -1778,7 +1829,13 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                                 </p>
                               ) : (
                                 <div className="max-h-36 overflow-y-auto custom-scrollbar grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-0.5">
-                                  {wsAllDocs.map((doc) => {
+                                  {resolveLiveWorkspaceDocuments({
+                                    workspaceId: ws.id,
+                                    fallbackWorkspaceId: workspaces[0]?.id,
+                                    allDocuments: activeDocs,
+                                    contextMode: 'all',
+                                    workspaceContextDocIds: wsContextIds,
+                                  }).map((doc) => {
                                     const checked = customDocIds.includes(doc.id);
                                     return (
                                       <label

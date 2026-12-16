@@ -74,7 +74,9 @@ import {
   isProGrantedAccount,
   isShareTimestampActive,
   isTreeShareActive,
+  resolveStrictTreeShareCandidates,
 } from '../lib/supabase';
+import { isMarkdownJottingDoc } from '../utils/wikilinkParser';
 import type { UserSettingsTab } from './UserSettingsModal';
 import type { LegalDocumentId } from '../data/unisonLegalDocs';
 import { AnchoredPortal } from './AnchoredPortal';
@@ -119,6 +121,8 @@ interface DocumentTabBarProps {
   userPlan?: PlanTier;
   workspaces?: Workspace[];
   activeWorkspaceId?: string;
+  workspaceContextDocIds?: string[];
+  onOpenWorkspaceContext?: () => void;
   storageUsedBytes?: number;
   storageLimitBytes?: number;
   documentsCount?: number;
@@ -197,6 +201,8 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
   userPlan = 'free',
   workspaces = [],
   activeWorkspaceId,
+  workspaceContextDocIds,
+  onOpenWorkspaceContext,
   storageUsedBytes = 0,
   storageLimitBytes,
   documentsCount,
@@ -984,15 +990,35 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
           {onGenerateShareLink && activeTabDocId !== 'view-graph' && (() => {
             const nonTrashedDocs = documents.filter((d) => !d.isDeleted);
             const activeDocFileSlug = activeDoc ? getPermanentFileShareSlug(activeDoc) : '';
-            const activeDocTreeSlug = activeDoc
-              ? getAssignedTreeShareSlug(activeDoc, user?.id, nonTrashedDocs)
+            const contextTreeCandidates = activeDoc
+              ? resolveStrictTreeShareCandidates(
+                  activeDoc,
+                  nonTrashedDocs,
+                  workspaceContextDocIds
+                ).included
+              : [];
+            const isStrictContextConfigured = workspaceContextDocIds !== undefined;
+            const activeTreeMemberDoc = isStrictContextConfigured
+              ? contextTreeCandidates.find((d) => isTreeShareActive(d)) ||
+                (contextTreeCandidates.some((d) => d.id === activeDoc?.id) && isTreeShareActive(activeDoc)
+                  ? activeDoc
+                  : undefined)
+              : isTreeShareActive(activeDoc)
+              ? activeDoc
+              : undefined;
+            const treeMetaSourceDoc =
+              activeTreeMemberDoc || contextTreeCandidates[0] || activeDoc;
+            const activeDocTreeSlug = treeMetaSourceDoc
+              ? getAssignedTreeShareSlug(treeMetaSourceDoc, user?.id, nonTrashedDocs)
               : '';
             const activeDocFileUrl = activeDocFileSlug ? buildViewerShareUrl(activeDocFileSlug) : '';
             const activeDocTreeUrl = activeDocTreeSlug ? buildViewerShareUrl(activeDocTreeSlug) : '';
             const activeDocFileExpiry = getEffectiveFileShareExpiry(activeDoc);
-            const activeDocTreeExpiry = getEffectiveTreeShareExpiry(activeDoc);
+            const activeDocTreeExpiry = getEffectiveTreeShareExpiry(treeMetaSourceDoc);
             const isCurrentFileActive = isFileShareActive(activeDoc);
-            const isCurrentTreeActive = isTreeShareActive(activeDoc);
+            const isCurrentTreeActive = isStrictContextConfigured
+              ? contextTreeCandidates.length > 0 && Boolean(activeTreeMemberDoc)
+              : isTreeShareActive(activeDoc);
             const isCurrentDocShared = isCurrentFileActive || isCurrentTreeActive;
 
             // Aggregate all shared links across workspace/documents (grouped trees + individual files)
@@ -1032,11 +1058,11 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
 
               const treeExp = getEffectiveTreeShareExpiry(d);
               const treeAct = isTreeShareActive(d);
-              if (treeAct || Boolean(d.treeShareExpiresAt)) {
+              if (isMarkdownJottingDoc(d) && (treeAct || Boolean(d.treeShareExpiresAt))) {
                 const tSlug = getAssignedTreeShareSlug(d, user?.id, nonTrashedDocs);
                 const wsName =
                   workspaces.find((w) => w.id === d.workspaceId || w.documentIds?.includes(d.id))?.name ||
-                  'Workspace Tree';
+                  'Workspace Context';
                 const existing = treeGroupsMap.get(tSlug);
                 if (!existing) {
                   treeGroupsMap.set(tSlug, {
@@ -1061,6 +1087,14 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                   }
                 }
               }
+            });
+
+            treeGroupsMap.forEach((group) => {
+              group.docs.sort((a, b) => {
+                const ao = typeof a.treeContextOrder === 'number' ? a.treeContextOrder : Number.MAX_SAFE_INTEGER;
+                const bo = typeof b.treeContextOrder === 'number' ? b.treeContextOrder : Number.MAX_SAFE_INTEGER;
+                return ao - bo;
+              });
             });
 
             const sharedTreeItems = Array.from(treeGroupsMap.values());
@@ -1381,7 +1415,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                           </div>
                         </div>
 
-                        {/* Card 2: Entire File Tree & Backlinks (Exact Same Permanent Link for All Files in Tree) */}
+                        {/* Card 2: Workspace Context Tree & Backlinks (Only Notes in Workspace Context Block) */}
                         <div
                           className={`p-3 rounded-xl border space-y-2.5 transition-all ${
                             isCurrentTreeActive
@@ -1394,10 +1428,14 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                               <GitFork className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
                               <div className="min-w-0">
                                 <div className="font-semibold text-[11.5px] text-slate-900 dark:text-white">
-                                  Entire File Tree &amp; Backlinks
+                                  Workspace Context Tree
                                 </div>
                                 <p className="text-[10.5px] text-slate-600 dark:text-slate-300 leading-snug mt-0.5">
-                                  Every file in this tree uses this same permanent link + left sidebar graph view.
+                                  {isStrictContextConfigured
+                                    ? `Shares only the ${contextTreeCandidates.length} note${
+                                        contextTreeCandidates.length === 1 ? '' : 's'
+                                      } in your Workspace Context block in order.`
+                                    : 'Every file in this tree uses this same permanent link + left sidebar graph view.'}
                                 </p>
                               </div>
                             </div>
@@ -1418,85 +1456,127 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                             </span>
                           </div>
 
-                          {activeDocTreeUrl && (
-                            <div className="flex items-center gap-1.5">
-                              <input
-                                type="text"
-                                readOnly
-                                value={activeDocTreeUrl}
-                                onClick={(e) => (e.target as HTMLInputElement).select()}
-                                className="flex-1 min-w-0 bg-white dark:bg-[#080a10] border border-slate-300 dark:border-white/[0.12] rounded-lg px-2.5 py-1.5 text-[10.5px] text-slate-800 dark:text-slate-100 font-mono focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400"
-                                title="Permanent file-tree link shared identically across every file in this tree"
-                              />
-                              <button
-                                type="button"
-                                disabled={shareState.busy}
-                                onClick={() => {
-                                  if (!isCurrentTreeActive) {
-                                    void handlePublishWithScope('tree', activeDoc?.id, 'current-tree');
-                                  } else {
-                                    void handleCopyShareUrl('current-tree', activeDocTreeUrl);
-                                  }
-                                }}
-                                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#222636] hover:bg-slate-100 dark:hover:bg-[#2c3145] border border-slate-200 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[10.5px] font-semibold flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60 shadow-xs transition-colors"
-                                title={
-                                  isCurrentTreeActive
-                                    ? 'Copy permanent file-tree link'
-                                    : 'Share entire file tree for 7 days & copy permanent link'
-                                }
-                              >
-                                {copiedLinkKey === 'current-tree' ? (
-                                  <Check className="w-3 h-3 text-emerald-500 dark:text-emerald-400" />
-                                ) : (
-                                  <Copy className="w-3 h-3" />
-                                )}
-                                <span>
-                                  {copiedLinkKey === 'current-tree'
-                                    ? 'Copied'
-                                    : isCurrentTreeActive
-                                    ? 'Copy'
-                                    : 'Share & Copy'}
-                                </span>
-                              </button>
-                            </div>
-                          )}
-
-                          <div className="flex items-center justify-between gap-1.5 pt-0.5">
-                            <button
-                              type="button"
-                              disabled={shareState.busy}
-                              onClick={() => handlePublishWithScope('tree')}
-                              className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-xs transition-colors"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              <span>{isCurrentTreeActive ? 'Renew Tree (7d)' : 'Share Tree (7d)'}</span>
-                            </button>
-
-                            <div className="flex items-center gap-1.5">
-                              {isCurrentTreeActive && onUnpublishShareLink && (
+                          {isStrictContextConfigured && contextTreeCandidates.length === 0 ? (
+                            <div className="rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 p-2.5 space-y-2">
+                              <p className="text-[10.5px] text-amber-800 dark:text-amber-200 leading-relaxed">
+                                Your Workspace Context block is empty. Add notes to Context so only those notes appear in Share Mode.
+                              </p>
+                              {onOpenWorkspaceContext && (
                                 <button
                                   type="button"
-                                  onClick={() => onUnpublishShareLink('tree')}
-                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-[#10121b] hover:bg-rose-50 dark:hover:bg-rose-950/60 border border-slate-200 dark:border-white/[0.12] hover:border-rose-300 dark:hover:border-rose-500/50 text-slate-700 dark:text-slate-200 hover:text-rose-700 dark:hover:text-rose-200 text-[10.5px] font-medium cursor-pointer transition-colors"
-                                  title="Unshare entire file tree (keeps permanent tree URL)"
+                                  onClick={() => {
+                                    setIsSharePopoverOpen(false);
+                                    onOpenWorkspaceContext();
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10.5px] font-semibold cursor-pointer transition-colors"
                                 >
-                                  <Lock className="w-3 h-3" />
-                                  <span>Unshare</span>
+                                  Open Workspace Context
                                 </button>
                               )}
-                              {isCurrentTreeActive && activeDocTreeUrl && (
-                                <a
-                                  href={activeDocTreeUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-semibold transition-colors"
-                                >
-                                  <span>Open</span>
-                                  <ExternalLink className="w-3 h-3" />
-                                </a>
-                              )}
                             </div>
-                          </div>
+                          ) : (
+                            <>
+                              {isStrictContextConfigured && contextTreeCandidates.length > 0 && (
+                                <div className="text-[10px] text-slate-600 dark:text-slate-300 bg-white/75 dark:bg-[#0d1018] border border-slate-200/80 dark:border-white/[0.08] rounded-lg px-2.5 py-1.5 leading-relaxed">
+                                  <span className="font-semibold text-indigo-700 dark:text-indigo-300">
+                                    Context ({contextTreeCandidates.length}):
+                                  </span>{' '}
+                                  {contextTreeCandidates
+                                    .slice(0, 4)
+                                    .map((d, idx) => `${idx + 1}. ${d.title || 'Untitled'}`)
+                                    .join(' · ')}
+                                  {contextTreeCandidates.length > 4
+                                    ? ` · +${contextTreeCandidates.length - 4} more`
+                                    : ''}
+                                </div>
+                              )}
+
+                              {activeDocTreeUrl && (
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    readOnly
+                                    value={activeDocTreeUrl}
+                                    onClick={(e) => (e.target as HTMLInputElement).select()}
+                                    className="flex-1 min-w-0 bg-white dark:bg-[#080a10] border border-slate-300 dark:border-white/[0.12] rounded-lg px-2.5 py-1.5 text-[10.5px] text-slate-800 dark:text-slate-100 font-mono focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400"
+                                    title="Permanent context-tree link shared across notes in Workspace Context"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={shareState.busy}
+                                    onClick={() => {
+                                      if (!isCurrentTreeActive) {
+                                        void handlePublishWithScope('tree', activeDoc?.id, 'current-tree');
+                                      } else {
+                                        void handleCopyShareUrl('current-tree', activeDocTreeUrl);
+                                      }
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#222636] hover:bg-slate-100 dark:hover:bg-[#2c3145] border border-slate-200 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[10.5px] font-semibold flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60 shadow-xs transition-colors"
+                                    title={
+                                      isCurrentTreeActive
+                                        ? 'Copy permanent context-tree link'
+                                        : 'Share Workspace Context notes for 7 days & copy link'
+                                    }
+                                  >
+                                    {copiedLinkKey === 'current-tree' ? (
+                                      <Check className="w-3 h-3 text-emerald-500 dark:text-emerald-400" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                    <span>
+                                      {copiedLinkKey === 'current-tree'
+                                        ? 'Copied'
+                                        : isCurrentTreeActive
+                                        ? 'Copy'
+                                        : 'Share & Copy'}
+                                    </span>
+                                  </button>
+                                </div>
+                              )}
+
+                              <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                                <button
+                                  type="button"
+                                  disabled={shareState.busy}
+                                  onClick={() => handlePublishWithScope('tree', activeDoc?.id)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-xs transition-colors"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                  <span>{isCurrentTreeActive ? 'Renew Tree (7d)' : 'Share Context (7d)'}</span>
+                                </button>
+
+                                <div className="flex items-center gap-1.5">
+                                  {isCurrentTreeActive && onUnpublishShareLink && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUnpublishShareLink(
+                                          'tree',
+                                          activeTreeMemberDoc?.id || activeDoc?.id
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-[#10121b] hover:bg-rose-50 dark:hover:bg-rose-950/60 border border-slate-200 dark:border-white/[0.12] hover:border-rose-300 dark:hover:border-rose-500/50 text-slate-700 dark:text-slate-200 hover:text-rose-700 dark:hover:text-rose-200 text-[10.5px] font-medium cursor-pointer transition-colors"
+                                      title="Unshare context tree link (keeps permanent URL)"
+                                    >
+                                      <Lock className="w-3 h-3" />
+                                      <span>Unshare</span>
+                                    </button>
+                                  )}
+                                  {isCurrentTreeActive && activeDocTreeUrl && (
+                                    <a
+                                      href={activeDocTreeUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-semibold transition-colors"
+                                    >
+                                      <span>Open</span>
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                            </>
+                          )}
                         </div>
 
                         {shareState.busy && (

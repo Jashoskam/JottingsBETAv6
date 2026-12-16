@@ -605,6 +605,7 @@ export interface JotDocument {
   treeShareSlug?: string;
   treeShareExpiresAt?: string;
   treeRootDocId?: string;
+  treeContextOrder?: number;
   updatedBy?: string;
   revision?: number;
   isDeleted?: boolean;

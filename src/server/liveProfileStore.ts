@@ -37,23 +37,90 @@ export interface LiveBlockSnapshot {
   type: string;
   content: string;
   level?: number;
+  headingLevel?: 1 | 2 | 3;
   language?: string;
   calloutType?: string;
   title?: string;
   checked?: boolean;
+  todoChecked?: boolean;
+  color?: string;
+  backgroundColor?: string;
+  fontSize?: string;
+  fontFamily?: string;
+  craftStyle?: unknown;
+  styleMetadata?: unknown;
+  isCollapsed?: boolean;
   imageUrl?: string;
   imageCaption?: string;
+  caption?: string;
+  imageWrap?: 'none' | 'left' | 'right' | 'center';
+  imageWidth?: number;
+  sourceUrl?: string;
+  sourceTitle?: string;
+  quoteAuthor?: string;
+  quoteStyle?: 'bordered' | 'card' | 'editorial';
+  executionResult?: unknown;
+  output?: string;
+  bannerTitle?: string;
+  useCustomSummary?: boolean;
+  customSummary?: string;
+  bannerBorderStyle?: 'solid' | 'dashed' | 'dotted' | 'double' | 'none';
+  bannerBorderColor?: string;
+  bannerBorderWidth?: string;
+  bannerBgOverlay?: string;
+  bannerTextColor?: string;
+  bannerBadgeText?: string;
+  bannerHeight?: 'compact' | 'standard' | 'tall';
+  bannerRadius?: 'none' | 'lg' | 'xl' | '2xl' | '3xl' | 'full';
+  capsuleName?: string;
+  capsuleUrl?: string;
+  capsulePlatform?: string;
+  capsuleNotes?: string;
+  capsuleProgress?: number;
+  capsuleProgressLabel?: string;
+  capsuleButtonText?: string;
+  capsuleShowProgress?: boolean;
+  blockWidthPx?: number;
+  blockLeftMarginPx?: number;
+  blockRightMarginPx?: number;
+  blockHeightPx?: number;
+  lockAspectRatio?: boolean;
+  aspectRatio?: number;
+  layoutRowId?: string;
   tableData?: unknown;
   mindmapData?: unknown;
+  fileName?: string;
   diagramCode?: string;
+  diagramType?: 'mermaid' | 'freehand';
+  freehandData?: string;
+  circuitData?: unknown;
+  cadModelData?: unknown;
+  equationLatex?: string;
+  equationSolution?: string;
   equationSteps?: unknown;
+  questionItems?: unknown;
+  interactiveTitle?: string;
+  interactiveHtml?: string;
+  interactiveCss?: string;
+  interactiveJs?: string;
+  interactiveMode?: 'code' | 'preview';
+  audioData?: unknown;
+  pdfAnnotationData?: unknown;
+  spacedRepetitionData?: unknown;
+  crossRefBlockId?: string;
+  crossRefLabel?: string;
   items?: unknown;
 }
 
 export interface LiveDocumentSnapshot {
   id: string;
   title: string;
+  author?: string;
+  type?: string;
   tags: string[];
+  properties?: unknown[];
+  notepads?: unknown[];
+  pageLayout?: unknown;
   folderPath?: string;
   updatedAt: string;
   createdAt: string;
@@ -74,6 +141,7 @@ export interface LiveWorkspaceRecord {
   description: string;
   themeAccent: string;
   contextMode?: LiveWorkspaceContextMode;
+  contextDocIds?: string[];
   selectedDocIds?: string[];
   documents: LiveDocumentSnapshot[];
   docCount: number;
@@ -93,10 +161,16 @@ export interface LiveJottingRecord {
   ownerAvatarUrl: string;
   ownerAccentColor: string;
   title: string;
+  author?: string;
+  type?: string;
   summary: string;
   tags: string[];
+  properties?: unknown[];
+  notepads?: unknown[];
+  pageLayout?: unknown;
   blocks: LiveBlockSnapshot[];
   views: number;
+  createdAt?: string;
   publishedAt: string;
   updatedAt: string;
 }
@@ -251,6 +325,19 @@ export function sanitizeSafeHttpUrl(raw?: string | null): string {
   } catch {
     return '';
   }
+}
+
+export function sanitizeSafeMediaUrl(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/assets/') && !trimmed.includes('..') && !trimmed.includes('\\')) {
+    return trimmed.slice(0, 512);
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed.slice(0, 500_000);
+  }
+  return sanitizeSafeHttpUrl(trimmed);
 }
 
 function sanitizeAccentColor(raw?: string | null): string {
@@ -540,32 +627,186 @@ function sanitizeBlocksForLive(rawBlocks: unknown): LiveBlockSnapshot[] {
     if (!item || typeof item !== 'object') continue;
     const b = item as Record<string, any>;
     const type = typeof b.type === 'string' ? b.type.slice(0, 40) : 'paragraph';
-    const content = typeof b.content === 'string' ? b.content.slice(0, 40000) : '';
+    const content = typeof b.content === 'string' ? b.content.slice(0, 60000) : '';
     const block: LiveBlockSnapshot = {
       id: typeof b.id === 'string' ? b.id.slice(0, 80) : `blk-${safeBlocks.length}`,
       type,
       content,
     };
     const rawLevel = typeof b.level === 'number' ? b.level : b.headingLevel;
-    if (typeof rawLevel === 'number' && rawLevel >= 1 && rawLevel <= 6) block.level = rawLevel;
+    if (typeof rawLevel === 'number' && rawLevel >= 1 && rawLevel <= 6) {
+      block.level = rawLevel;
+      if (rawLevel === 1 || rawLevel === 2 || rawLevel === 3) {
+        block.headingLevel = rawLevel;
+      }
+    }
     if (typeof b.language === 'string') block.language = b.language.slice(0, 32);
     if (typeof b.calloutType === 'string') block.calloutType = b.calloutType.slice(0, 32);
     if (typeof b.title === 'string') block.title = b.title.slice(0, 200);
     if (typeof b.checked === 'boolean') block.checked = b.checked;
+    if (typeof b.todoChecked === 'boolean') block.todoChecked = b.todoChecked;
+    if (typeof b.color === 'string') block.color = b.color.slice(0, 64);
+    if (typeof b.backgroundColor === 'string') block.backgroundColor = b.backgroundColor.slice(0, 64);
+    if (typeof b.fontSize === 'string') block.fontSize = b.fontSize.slice(0, 24);
+    if (typeof b.fontFamily === 'string') block.fontFamily = b.fontFamily.slice(0, 80);
+    if (b.craftStyle && typeof b.craftStyle === 'object') block.craftStyle = b.craftStyle;
+    if (b.styleMetadata && typeof b.styleMetadata === 'object') block.styleMetadata = b.styleMetadata;
+    if (typeof b.isCollapsed === 'boolean') block.isCollapsed = b.isCollapsed;
+
     if (typeof b.imageUrl === 'string') {
-      const safeImg = sanitizeSafeHttpUrl(b.imageUrl);
+      const safeImg = sanitizeSafeMediaUrl(b.imageUrl);
       if (safeImg) block.imageUrl = safeImg;
     }
-    const rawCaption = typeof b.imageCaption === 'string' ? b.imageCaption : b.caption;
-    if (typeof rawCaption === 'string') block.imageCaption = rawCaption.slice(0, 300);
+    const rawCaption = typeof b.caption === 'string' ? b.caption : b.imageCaption;
+    if (typeof rawCaption === 'string') {
+      block.imageCaption = rawCaption.slice(0, 300);
+      block.caption = rawCaption.slice(0, 300);
+    }
+    if (b.imageWrap === 'none' || b.imageWrap === 'left' || b.imageWrap === 'right' || b.imageWrap === 'center') {
+      block.imageWrap = b.imageWrap;
+    }
+    if (typeof b.imageWidth === 'number' && Number.isFinite(b.imageWidth)) block.imageWidth = b.imageWidth;
+    if (typeof b.sourceUrl === 'string') {
+      const safeSource = sanitizeSafeHttpUrl(b.sourceUrl);
+      if (safeSource) block.sourceUrl = safeSource;
+    }
+    if (typeof b.sourceTitle === 'string') block.sourceTitle = b.sourceTitle.slice(0, 200);
+
+    if (typeof b.quoteAuthor === 'string') block.quoteAuthor = b.quoteAuthor.slice(0, 120);
+    if (b.quoteStyle === 'bordered' || b.quoteStyle === 'card' || b.quoteStyle === 'editorial') {
+      block.quoteStyle = b.quoteStyle;
+    }
+    if (b.executionResult && typeof b.executionResult === 'object') block.executionResult = b.executionResult;
+    if (typeof b.output === 'string') block.output = b.output.slice(0, 20000);
+
+    if (typeof b.bannerTitle === 'string') block.bannerTitle = b.bannerTitle.slice(0, 240);
+    if (typeof b.useCustomSummary === 'boolean') block.useCustomSummary = b.useCustomSummary;
+    if (typeof b.customSummary === 'string') block.customSummary = b.customSummary.slice(0, 1000);
+    if (
+      b.bannerBorderStyle === 'solid' ||
+      b.bannerBorderStyle === 'dashed' ||
+      b.bannerBorderStyle === 'dotted' ||
+      b.bannerBorderStyle === 'double' ||
+      b.bannerBorderStyle === 'none'
+    ) {
+      block.bannerBorderStyle = b.bannerBorderStyle;
+    }
+    if (typeof b.bannerBorderColor === 'string') block.bannerBorderColor = b.bannerBorderColor.slice(0, 64);
+    if (typeof b.bannerBorderWidth === 'string') block.bannerBorderWidth = b.bannerBorderWidth.slice(0, 16);
+    if (typeof b.bannerBgOverlay === 'string') block.bannerBgOverlay = b.bannerBgOverlay.slice(0, 80);
+    if (typeof b.bannerTextColor === 'string') block.bannerTextColor = b.bannerTextColor.slice(0, 64);
+    if (typeof b.bannerBadgeText === 'string') block.bannerBadgeText = b.bannerBadgeText.slice(0, 80);
+    if (b.bannerHeight === 'compact' || b.bannerHeight === 'standard' || b.bannerHeight === 'tall') {
+      block.bannerHeight = b.bannerHeight;
+    }
+    if (
+      b.bannerRadius === 'none' ||
+      b.bannerRadius === 'lg' ||
+      b.bannerRadius === 'xl' ||
+      b.bannerRadius === '2xl' ||
+      b.bannerRadius === '3xl' ||
+      b.bannerRadius === 'full'
+    ) {
+      block.bannerRadius = b.bannerRadius;
+    }
+
+    if (typeof b.capsuleName === 'string') block.capsuleName = b.capsuleName.slice(0, 200);
+    if (typeof b.capsuleUrl === 'string') {
+      const safeCap = sanitizeSafeHttpUrl(b.capsuleUrl);
+      if (safeCap) block.capsuleUrl = safeCap;
+    }
+    if (typeof b.capsulePlatform === 'string') block.capsulePlatform = b.capsulePlatform.slice(0, 40);
+    if (typeof b.capsuleNotes === 'string') block.capsuleNotes = b.capsuleNotes.slice(0, 1000);
+    if (typeof b.capsuleProgress === 'number' && Number.isFinite(b.capsuleProgress)) {
+      block.capsuleProgress = b.capsuleProgress;
+    }
+    if (typeof b.capsuleProgressLabel === 'string') block.capsuleProgressLabel = b.capsuleProgressLabel.slice(0, 120);
+    if (typeof b.capsuleButtonText === 'string') block.capsuleButtonText = b.capsuleButtonText.slice(0, 80);
+    if (typeof b.capsuleShowProgress === 'boolean') block.capsuleShowProgress = b.capsuleShowProgress;
+
+    if (typeof b.blockWidthPx === 'number' && Number.isFinite(b.blockWidthPx)) block.blockWidthPx = b.blockWidthPx;
+    if (typeof b.blockLeftMarginPx === 'number' && Number.isFinite(b.blockLeftMarginPx)) {
+      block.blockLeftMarginPx = b.blockLeftMarginPx;
+    }
+    if (typeof b.blockRightMarginPx === 'number' && Number.isFinite(b.blockRightMarginPx)) {
+      block.blockRightMarginPx = b.blockRightMarginPx;
+    }
+    if (typeof b.blockHeightPx === 'number' && Number.isFinite(b.blockHeightPx)) block.blockHeightPx = b.blockHeightPx;
+    if (typeof b.lockAspectRatio === 'boolean') block.lockAspectRatio = b.lockAspectRatio;
+    if (typeof b.aspectRatio === 'number' && Number.isFinite(b.aspectRatio)) block.aspectRatio = b.aspectRatio;
+    if (typeof b.layoutRowId === 'string') block.layoutRowId = b.layoutRowId.slice(0, 80);
+
     if (b.tableData && typeof b.tableData === 'object') block.tableData = b.tableData;
     if (b.mindmapData && typeof b.mindmapData === 'object') block.mindmapData = b.mindmapData;
-    if (typeof b.diagramCode === 'string') block.diagramCode = b.diagramCode.slice(0, 20000);
+    if (typeof b.fileName === 'string') block.fileName = b.fileName.slice(0, 160);
+    if (typeof b.diagramCode === 'string') block.diagramCode = b.diagramCode.slice(0, 30000);
+    if (b.diagramType === 'mermaid' || b.diagramType === 'freehand') block.diagramType = b.diagramType;
+    if (typeof b.freehandData === 'string') block.freehandData = b.freehandData.slice(0, 100000);
+    if (b.circuitData && typeof b.circuitData === 'object') block.circuitData = b.circuitData;
+    if (b.cadModelData && typeof b.cadModelData === 'object') block.cadModelData = b.cadModelData;
+
+    if (typeof b.equationLatex === 'string') block.equationLatex = b.equationLatex.slice(0, 10000);
+    if (typeof b.equationSolution === 'string') block.equationSolution = b.equationSolution.slice(0, 20000);
     if (Array.isArray(b.equationSteps)) block.equationSteps = b.equationSteps.slice(0, 50);
+
+    if (Array.isArray(b.questionItems)) block.questionItems = b.questionItems.slice(0, 60);
+    if (typeof b.interactiveTitle === 'string') block.interactiveTitle = b.interactiveTitle.slice(0, 200);
+    if (typeof b.interactiveHtml === 'string') block.interactiveHtml = b.interactiveHtml.slice(0, 60000);
+    if (typeof b.interactiveCss === 'string') block.interactiveCss = b.interactiveCss.slice(0, 30000);
+    if (typeof b.interactiveJs === 'string') block.interactiveJs = b.interactiveJs.slice(0, 60000);
+    if (b.interactiveMode === 'code' || b.interactiveMode === 'preview') {
+      block.interactiveMode = b.interactiveMode;
+    }
+
+    if (b.audioData && typeof b.audioData === 'object') block.audioData = b.audioData;
+    if (b.pdfAnnotationData && typeof b.pdfAnnotationData === 'object') {
+      block.pdfAnnotationData = b.pdfAnnotationData;
+    }
+    if (b.spacedRepetitionData && typeof b.spacedRepetitionData === 'object') {
+      block.spacedRepetitionData = b.spacedRepetitionData;
+    }
+    if (typeof b.crossRefBlockId === 'string') block.crossRefBlockId = b.crossRefBlockId.slice(0, 80);
+    if (typeof b.crossRefLabel === 'string') block.crossRefLabel = b.crossRefLabel.slice(0, 160);
     if (Array.isArray(b.items)) block.items = b.items.slice(0, 100);
     safeBlocks.push(block);
   }
   return safeBlocks;
+}
+
+function sanitizePropertiesForLive(rawProps: unknown): unknown[] {
+  if (!Array.isArray(rawProps)) return [];
+  return rawProps
+    .filter((p): p is Record<string, any> => Boolean(p && typeof p === 'object'))
+    .slice(0, 40)
+    .map((p, idx) => ({
+      id: typeof p.id === 'string' ? p.id.slice(0, 80) : `prop-${idx}`,
+      key: typeof p.key === 'string' ? p.key.slice(0, 80) : 'property',
+      type: typeof p.type === 'string' ? p.type.slice(0, 24) : 'text',
+      value: p.value,
+    }));
+}
+
+function sanitizeNotepadsForLive(rawNotepads: unknown): unknown[] {
+  if (!Array.isArray(rawNotepads)) return [];
+  return rawNotepads
+    .filter((n): n is Record<string, any> => Boolean(n && typeof n === 'object'))
+    .slice(0, 30)
+    .map((n, idx) => ({
+      id: typeof n.id === 'string' ? n.id.slice(0, 80) : `pad-${idx}`,
+      x: typeof n.x === 'number' && Number.isFinite(n.x) ? n.x : 0,
+      y: typeof n.y === 'number' && Number.isFinite(n.y) ? n.y : 0,
+      ...(typeof n.width === 'number' && Number.isFinite(n.width) ? { width: n.width } : {}),
+      ...(typeof n.height === 'number' && Number.isFinite(n.height) ? { height: n.height } : {}),
+      content: typeof n.content === 'string' ? n.content.slice(0, 10000) : '',
+      collapsed: Boolean(n.collapsed),
+      locked: Boolean(n.locked),
+      ...(typeof n.anchorBlockId === 'string' ? { anchorBlockId: n.anchorBlockId.slice(0, 80) } : {}),
+      ...(typeof n.anchorOffsetX === 'number' ? { anchorOffsetX: n.anchorOffsetX } : {}),
+      ...(typeof n.anchorOffsetY === 'number' ? { anchorOffsetY: n.anchorOffsetY } : {}),
+      ...(typeof n.zIndex === 'number' ? { zIndex: n.zIndex } : {}),
+      createdAt: typeof n.createdAt === 'string' ? n.createdAt : new Date().toISOString(),
+      updatedAt: typeof n.updatedAt === 'string' ? n.updatedAt : new Date().toISOString(),
+    }));
 }
 
 function sanitizeDocumentsForLive(rawDocs: unknown): LiveDocumentSnapshot[] {
@@ -577,6 +818,8 @@ function sanitizeDocumentsForLive(rawDocs: unknown): LiveDocumentSnapshot[] {
     if (d.isDeleted) continue;
     const id = typeof d.id === 'string' ? d.id.slice(0, 120) : `doc-${safeDocs.length}`;
     const title = (typeof d.title === 'string' ? d.title.trim() : 'Untitled Jotting').slice(0, 180) || 'Untitled Jotting';
+    const author = typeof d.author === 'string' ? d.author.trim().slice(0, 120) : undefined;
+    const type = typeof d.type === 'string' ? d.type.trim().slice(0, 40) : undefined;
     const tags = Array.isArray(d.tags)
       ? d.tags
           .filter((t: unknown): t is string => typeof t === 'string')
@@ -585,10 +828,18 @@ function sanitizeDocumentsForLive(rawDocs: unknown): LiveDocumentSnapshot[] {
           .slice(0, 16)
       : [];
     const folderPath = typeof d.folderPath === 'string' ? d.folderPath.trim().slice(0, 160) : undefined;
+    const properties = sanitizePropertiesForLive(d.properties);
+    const notepads = sanitizeNotepadsForLive(d.notepads);
+    const pageLayout = d.pageLayout && typeof d.pageLayout === 'object' ? d.pageLayout : undefined;
     safeDocs.push({
       id,
       title,
+      ...(author ? { author } : {}),
+      ...(type ? { type } : {}),
       tags,
+      ...(properties.length > 0 ? { properties } : {}),
+      ...(notepads.length > 0 ? { notepads } : {}),
+      ...(pageLayout ? { pageLayout } : {}),
       folderPath,
       updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : new Date().toISOString(),
       createdAt: typeof d.createdAt === 'string' ? d.createdAt : new Date().toISOString(),
@@ -606,6 +857,7 @@ export function publishLiveWorkspace(params: {
   requestedSlug?: string;
   themeAccent?: string;
   contextMode?: LiveWorkspaceContextMode;
+  contextDocIds?: unknown;
   selectedDocIds?: unknown;
   documents: unknown;
 }): { liveWorkspace?: LiveWorkspaceRecord; error?: string; status?: number } {
@@ -621,17 +873,42 @@ export function publishLiveWorkspace(params: {
     params.contextMode === 'context' || params.contextMode === 'custom' || params.contextMode === 'all'
       ? params.contextMode
       : 'all';
-  const selectedDocIds = Array.isArray(params.selectedDocIds)
-    ? Array.from(
-        new Set(
-          params.selectedDocIds
-            .filter((id): id is string => typeof id === 'string')
-            .map((id) => id.trim().slice(0, 120))
-            .filter(Boolean)
-        )
-      ).slice(0, 80)
-    : undefined;
-  const safeDocs = sanitizeDocumentsForLive(params.documents);
+  const sanitizeIdList = (raw: unknown): string[] | undefined =>
+    Array.isArray(raw)
+      ? Array.from(
+          new Set(
+            raw
+              .filter((id): id is string => typeof id === 'string')
+              .map((id) => id.trim().slice(0, 120))
+              .filter(Boolean)
+          )
+        ).slice(0, 80)
+      : undefined;
+  const contextDocIds = sanitizeIdList(params.contextDocIds);
+  const selectedDocIds = sanitizeIdList(params.selectedDocIds);
+  const sanitizedDocs = sanitizeDocumentsForLive(params.documents);
+  const orderedDocs = (() => {
+    if (!contextDocIds || contextDocIds.length === 0) return sanitizedDocs;
+    if (contextMode === 'custom') return sanitizedDocs;
+    const byId = new Map(sanitizedDocs.map((d) => [d.id, d]));
+    const placed = new Set<string>();
+    const result: LiveDocumentSnapshot[] = [];
+    for (const id of contextDocIds) {
+      if (placed.has(id)) continue;
+      const doc = byId.get(id);
+      if (doc) {
+        placed.add(id);
+        result.push(doc);
+      }
+    }
+    for (const doc of sanitizedDocs) {
+      if (!placed.has(doc.id)) {
+        placed.add(doc.id);
+        result.push(doc);
+      }
+    }
+    return result;
+  })();
   const now = new Date().toISOString();
 
   // Check if this user already published this workspace
@@ -675,9 +952,10 @@ export function publishLiveWorkspace(params: {
     description: cleanDescription,
     themeAccent: sanitizeAccentColor(params.themeAccent || params.owner.accentColor),
     contextMode,
+    ...(contextDocIds ? { contextDocIds } : {}),
     selectedDocIds,
-    documents: safeDocs,
-    docCount: safeDocs.length,
+    documents: orderedDocs,
+    docCount: orderedDocs.length,
     views: existingEntry?.views ?? 0,
     publishedAt: existingEntry?.publishedAt ?? now,
     updatedAt: now,
@@ -710,8 +988,15 @@ export function publishLiveJotting(params: {
   workspaceId?: string;
   workspaceName?: string;
   title: string;
+  author?: string;
+  type?: string;
   summary?: string;
   tags?: unknown;
+  properties?: unknown;
+  notepads?: unknown;
+  pageLayout?: unknown;
+  createdAt?: string;
+  updatedAt?: string;
   requestedSlug?: string;
   blocks: unknown;
 }): { liveJotting?: LiveJottingRecord; error?: string; status?: number } {
@@ -723,6 +1008,8 @@ export function publishLiveJotting(params: {
 
   const cleanTitle = (params.title || 'Untitled Jotting').trim().slice(0, 180);
   const safeBlocks = sanitizeBlocksForLive(params.blocks);
+  const safeProperties = sanitizePropertiesForLive(params.properties);
+  const safeNotepads = sanitizeNotepadsForLive(params.notepads);
   const autoSummary =
     (params.summary || '').trim().slice(0, 280) ||
     safeBlocks
@@ -781,12 +1068,24 @@ export function publishLiveJotting(params: {
     ownerAvatarUrl: params.owner.avatarUrl,
     ownerAccentColor: params.owner.accentColor,
     title: cleanTitle,
+    ...(typeof params.author === 'string' && params.author.trim()
+      ? { author: params.author.trim().slice(0, 120) }
+      : {}),
+    ...(typeof params.type === 'string' && params.type.trim()
+      ? { type: params.type.trim().slice(0, 40) }
+      : {}),
     summary: autoSummary,
     tags: safeTags,
+    ...(safeProperties.length > 0 ? { properties: safeProperties } : {}),
+    ...(safeNotepads.length > 0 ? { notepads: safeNotepads } : {}),
+    ...(params.pageLayout && typeof params.pageLayout === 'object'
+      ? { pageLayout: params.pageLayout }
+      : {}),
     blocks: safeBlocks,
     views: existingEntry?.views ?? 0,
+    ...(typeof params.createdAt === 'string' ? { createdAt: params.createdAt } : {}),
     publishedAt: existingEntry?.publishedAt ?? now,
-    updatedAt: now,
+    updatedAt: typeof params.updatedAt === 'string' ? params.updatedAt : now,
   };
 
   state.liveJottings[slug] = record;

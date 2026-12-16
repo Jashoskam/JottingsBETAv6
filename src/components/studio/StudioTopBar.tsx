@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { AppLogo } from '../AppLogo';
 import {
   ArrowLeft,
   Download,
@@ -105,7 +106,7 @@ export const StudioTopBar: React.FC<StudioTopBarProps> = ({
       data-slate-copy-ignore="true"
       className={`z-20 flex h-11 shrink-0 items-center justify-between border-b px-3.5 backdrop-blur-md ${borderCls}`}
     >
-      {/* Left: Back switcher, Project Title, Save status */}
+      {/* Left: Back switcher, Brand Logo, Project Title, Save status */}
       <div className="flex items-center gap-2.5 min-w-0">
         {onBackToEditor && (
           <button
@@ -118,6 +119,8 @@ export const StudioTopBar: React.FC<StudioTopBarProps> = ({
             <span className="hidden sm:inline">Jottings</span>
           </button>
         )}
+
+        <AppLogo variant="icon" size="sm" theme={darkMode ? 'dark' : 'light'} />
 
         <div className="h-4 w-px bg-current opacity-15" />
 

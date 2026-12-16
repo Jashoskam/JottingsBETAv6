@@ -32,10 +32,14 @@ import {
   Plus,
   Minus,
   LogIn,
+  ChevronLeft,
+  ChevronRight,
+  Radio,
 } from 'lucide-react';
 import { JotDocument, ContentBlock, WorkspaceNotepad, UnisonUser } from '../types';
 import { getBannerVisualStyles } from '../utils/grainyBannerGenerator';
 import { SmartImage, ImageSourceBadge } from './SmartImage';
+import { AppLogo } from './AppLogo';
 import {
   fetchPublicSharedDocumentWithGraph,
   subscribeToPublicDocument,
@@ -45,6 +49,12 @@ import {
   getEffectiveTreeShareExpiry,
   getRemainingShareTimeLabel,
 } from '../lib/supabase';
+import {
+  fetchLiveJottingApi,
+  fetchLiveWorkspaceApi,
+  liveJottingToSharedViewerResult,
+  liveWorkspaceToSharedViewerResult,
+} from '../lib/profileLiveApi';
 import { FormattedContent } from './FormattedContent';
 import { InteractiveMindmap } from './InteractiveMindmap';
 import { CodeBlock } from './CodeBlock';
@@ -69,20 +79,29 @@ import { getBlockAppearance } from './CenterPanel';
 import { JottingLogoLoader } from './JottingLogoLoader';
 import { extractCleanRawDocumentText, handleReadingModeClipboardCopy } from '../utils/rawTextExtractor';
 
+export interface LiveViewerRouteTarget {
+  kind: 'live-workspace' | 'live-jotting';
+  slug: string;
+}
+
 interface PublicDocumentViewerProps {
-  viewParam: string;
+  viewParam?: string;
+  liveRoute?: LiveViewerRouteTarget;
   viewerUser?: UnisonUser | null;
   onCopyToWorkspace?: (doc: JotDocument) => Promise<void>;
   onRequestSignIn?: (pendingRemixDoc?: JotDocument) => void;
   onSignOut?: () => void;
+  onNavigatePortal?: (queryOrPath: string) => void;
 }
 
 export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
-  viewParam,
+  viewParam = '',
+  liveRoute,
   viewerUser,
   onCopyToWorkspace,
   onRequestSignIn,
   onSignOut,
+  onNavigatePortal,
 }) => {
   const isLoggedIn = Boolean(viewerUser);
   const [activeViewParam, setActiveViewParam] = useState(viewParam);
@@ -93,6 +112,17 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
   });
   const [doc, setDoc] = useState<JotDocument | null>(null);
   const [graphDocuments, setGraphDocuments] = useState<JotDocument[]>([]);
+  const [liveMeta, setLiveMeta] = useState<{
+    kind: 'live-workspace' | 'live-jotting';
+    slug: string;
+    title?: string;
+    description?: string;
+    workspaceName?: string;
+    ownerHandle?: string;
+    ownerDisplayName?: string;
+    contextMode?: string;
+    views?: number;
+  } | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [expiredInfo, setExpiredInfo] = useState<{
@@ -191,11 +221,96 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
   useEffect(() => {
     let active = true;
     let presenceChannel: { unsubscribe?: () => void } | null = null;
+    let pollInterval: number | null = null;
 
-    const load = async () => {
+    const loadLiveRoute = async (silent = false) => {
+      if (!liveRoute) return;
+      if (!silent) {
+        setIsLoading(true);
+        setNotFound(false);
+        setExpiredInfo(null);
+      }
+
+      if (liveRoute.kind === 'live-jotting') {
+        const res = await fetchLiveJottingApi(liveRoute.slug, silent);
+        if (!active) return;
+        if (!res) {
+          if (!silent) {
+            setDoc(null);
+            setGraphDocuments([]);
+            setLiveMeta(null);
+            setNotFound(true);
+            setIsLoading(false);
+          }
+          return;
+        }
+        const converted = liveJottingToSharedViewerResult(res);
+        activeDocIdRef.current = converted.document.id;
+        isTreeShareRef.current = false;
+        setLiveMeta({
+          kind: 'live-jotting',
+          slug: res.slug,
+          title: res.title,
+          workspaceName: res.workspaceName,
+          ownerHandle: res.ownerHandle,
+          ownerDisplayName: res.ownerDisplayName,
+          views: res.views,
+        });
+        setDoc(converted.document);
+        setGraphDocuments(converted.graphDocuments);
+        setIsLoading(false);
+        if (typeof window !== 'undefined' && converted.document.title) {
+          window.document.title = `${converted.document.title} — Reading View`;
+        }
+        return;
+      }
+
+      const ws = await fetchLiveWorkspaceApi(liveRoute.slug, silent);
+      if (!active) return;
+      if (!ws) {
+        if (!silent) {
+          setDoc(null);
+          setGraphDocuments([]);
+          setLiveMeta(null);
+          setNotFound(true);
+          setIsLoading(false);
+        }
+        return;
+      }
+      const targetNote = activeDocIdRef.current || activeNoteParam || undefined;
+      const converted = liveWorkspaceToSharedViewerResult(ws, targetNote);
+      setLiveMeta({
+        kind: 'live-workspace',
+        slug: ws.slug,
+        title: ws.title,
+        description: ws.description,
+        ownerHandle: ws.ownerHandle,
+        ownerDisplayName: ws.ownerDisplayName,
+        contextMode: ws.contextMode,
+        views: ws.views,
+      });
+      if (!converted.document) {
+        setDoc(null);
+        setGraphDocuments([]);
+        setNotFound(true);
+        setIsLoading(false);
+        return;
+      }
+      activeDocIdRef.current = converted.document.id;
+      isTreeShareRef.current = true;
+      setGraphDocuments(converted.graphDocuments);
+      setDoc(converted.document);
+      setIsLoading(false);
+      if (typeof window !== 'undefined' && converted.document.title) {
+        window.document.title = `${converted.document.title} — Reading View`;
+      }
+    };
+
+    const loadShared = async () => {
       setIsLoading(true);
       setNotFound(false);
       setExpiredInfo(null);
+      setLiveMeta(null);
       const result = await fetchPublicSharedDocumentWithGraph(activeViewParam, {
         noteId: activeNoteParam || undefined,
       });
@@ -245,20 +360,32 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
       }
     };
 
-    load();
+    if (liveRoute) {
+      activeDocIdRef.current = activeNoteParam || null;
+      void loadLiveRoute(false);
+      pollInterval = window.setInterval(() => {
+        void loadLiveRoute(true);
+      }, 15_000);
+    } else {
+      void loadShared();
+    }
 
     return () => {
       active = false;
+      if (pollInterval !== null) {
+        window.clearInterval(pollInterval);
+      }
       try {
         presenceChannel?.unsubscribe?.();
       } catch {
         // ignore cleanup error
       }
     };
-  }, [activeViewParam, viewerUser?.id]);
+  }, [activeViewParam, liveRoute?.kind, liveRoute?.slug, viewerUser?.id]);
 
-  // Live Supabase Realtime subscription keyed to whichever note is currently active in the viewer
+  // Live Supabase Realtime subscription keyed to whichever note is currently active in the viewer (skipped for live routes which poll /api/live/*)
   useEffect(() => {
+    if (liveRoute) return;
     const activeDocId = doc?.id;
     if (!activeDocId) return;
     let active = true;
@@ -285,7 +412,7 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
         // ignore cleanup error
       }
     };
-  }, [doc?.id]);
+  }, [doc?.id, liveRoute]);
 
   // Fast client-side switch when clicking notes or using browser Back/Forward within the same shared file tree
   useEffect(() => {
@@ -319,6 +446,26 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
           )
         : undefined);
     if (!targetDoc || targetDoc.id === doc?.id) return;
+
+    if (liveRoute?.kind === 'live-workspace') {
+      activeDocIdRef.current = targetDoc.id;
+      isTreeShareRef.current = true;
+      setDoc({ ...targetDoc, shareScope: 'tree' });
+      setActiveNoteParam(targetDoc.id);
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href);
+        url.searchParams.set('live-workspace', liveRoute.slug);
+        url.searchParams.set('note', targetDoc.id);
+        url.searchParams.delete('view');
+        url.searchParams.delete('share');
+        window.history.pushState({}, '', url.toString());
+        if (targetDoc.title) {
+          window.document.title = `${targetDoc.title} — Reading View`;
+        }
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
 
     const treeSlug = (doc?.treeShareSlug || activeViewParam || '').trim();
     if (treeSlug) {
@@ -362,7 +509,9 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
   }, [graphDocuments, doc]);
 
   const isTreeShare = Boolean(
-    doc && doc.shareScope !== 'file' && (doc.shareScope === 'tree' || jottingGraphDocs.length > 1)
+    doc &&
+      (liveRoute?.kind === 'live-workspace' ||
+        (doc.shareScope !== 'file' && (doc.shareScope === 'tree' || jottingGraphDocs.length > 1)))
   );
 
   const effectiveAllDocs = useMemo(() => {
@@ -374,14 +523,25 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
     return buildJottingsBacklinkGraph(effectiveAllDocs, doc?.id);
   }, [effectiveAllDocs, doc?.id]);
 
+  // Preserve exact user-assigned workspace context ordering rather than re-sorting A-Z
   const filteredJottingDocs = useMemo(() => {
     const q = jottingSearch.trim().toLowerCase();
-    const list = [...jottingGraphDocs].sort((a, b) =>
-      (a.title || '').localeCompare(b.title || '')
-    );
+    const list = [...jottingGraphDocs];
     if (!q) return list;
     return list.filter((d) => (d.title || 'Untitled Jotting').toLowerCase().includes(q));
   }, [jottingGraphDocs, jottingSearch]);
+
+  const activeSequenceIndex = useMemo(() => {
+    if (!doc) return -1;
+    return jottingGraphDocs.findIndex((d) => d.id === doc.id);
+  }, [jottingGraphDocs, doc]);
+
+  const prevSequenceDoc =
+    activeSequenceIndex > 0 ? jottingGraphDocs[activeSequenceIndex - 1] : null;
+  const nextSequenceDoc =
+    activeSequenceIndex >= 0 && activeSequenceIndex < jottingGraphDocs.length - 1
+      ? jottingGraphDocs[activeSequenceIndex + 1]
+      : null;
 
   const incomingBacklinks = useMemo(() => {
     if (!doc || !isTreeShare) return [];
@@ -580,9 +740,25 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
       data-document-scroll-area="true"
       className="min-h-screen w-full bg-black text-white py-6 px-3 sm:px-6 overflow-y-auto custom-scrollbar font-sans"
     >
-      {/* Reader Mode Top Bar — always shown so readers can browse tree, zoom, or Remix */}
+      {/* Reader Mode Top Bar — unified brand logo, browse tree/context, zoom, or Remix */}
       <div className="w-full max-w-[1440px] mx-auto mb-4 px-1 flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex items-center gap-3 min-w-0">
+          <a
+            href="/"
+            onClick={(e) => {
+              if (onNavigatePortal) {
+                e.preventDefault();
+                onNavigatePortal('/');
+              }
+            }}
+            className="inline-flex items-center hover:opacity-85 transition-opacity shrink-0"
+            aria-label="JottingLabs Home"
+          >
+            <AppLogo variant="wordmark" size="sm" theme="dark" />
+          </a>
+
+          <span aria-hidden="true" className="hidden sm:inline-block h-4 w-px bg-neutral-800 shrink-0" />
+
           {isTreeShare && !isLeftSidebarOpen && (
             <button
               type="button"
@@ -595,7 +771,26 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
             </button>
           )}
 
-          {isLoggedIn ? (
+          {liveMeta && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300 shrink-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              <span>{liveMeta.kind === 'live-workspace' ? 'LIVE WORKSPACE' : 'LIVE JOTTING'}</span>
+            </span>
+          )}
+
+          {liveMeta?.ownerHandle ? (
+            <button
+              type="button"
+              onClick={() => onNavigatePortal?.(`?profile=${encodeURIComponent(liveMeta.ownerHandle!)}`)}
+              className="hidden sm:inline-flex items-center gap-1.5 text-neutral-300 hover:text-white transition-colors truncate cursor-pointer"
+            >
+              <Radio className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <span className="truncate">
+                by <strong className="text-white">@{liveMeta.ownerHandle}</strong>
+                {liveMeta.title && liveMeta.kind === 'live-workspace' ? ` · ${liveMeta.title}` : ''}
+              </span>
+            </button>
+          ) : isLoggedIn ? (
             <div className="flex items-center gap-2 text-neutral-300 min-w-0">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span className="truncate">
@@ -890,6 +1085,7 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
                 <div className="space-y-1 overflow-y-auto custom-scrollbar pr-0.5">
                   {filteredJottingDocs.map((jDoc) => {
                     const isCurrent = jDoc.id === doc.id;
+                    const seqIdx = jottingGraphDocs.findIndex((item) => item.id === jDoc.id);
                     const isRoot = Boolean(doc.treeRootDocId && jDoc.id === doc.treeRootDocId);
                     const inCount = jottingsGraphSummary.incomingByDocId[jDoc.id]?.length || 0;
                     const outCount = jottingsGraphSummary.outgoingByDocId[jDoc.id]?.length || 0;
@@ -907,6 +1103,15 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
                         }`}
                       >
                         <div className="flex items-center gap-2 min-w-0">
+                          {seqIdx >= 0 && (
+                            <span
+                              className={`text-[10px] font-mono tabular-nums shrink-0 w-5 ${
+                                isCurrent ? 'text-indigo-300 font-bold' : 'text-neutral-500'
+                              }`}
+                            >
+                              {String(seqIdx + 1).padStart(2, '0')}
+                            </span>
+                          )}
                           <FileText
                             className={`w-3.5 h-3.5 shrink-0 ${
                               isCurrent ? 'text-indigo-300' : 'text-neutral-400'
@@ -915,7 +1120,7 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
                           <span className="text-xs font-semibold truncate">
                             {(jDoc.title || 'Untitled Jotting').replace(/\.md$/i, '')}
                           </span>
-                          {isRoot && (
+                          {isRoot && !liveMeta && (
                             <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">
                               Root
                             </span>
@@ -1597,6 +1802,50 @@ export const PublicDocumentViewer: React.FC<PublicDocumentViewerProps> = ({
         })}
 
         <div className="clear-both" />
+
+        {isTreeShare && (prevSequenceDoc || nextSequenceDoc) && (
+          <div className="pt-6 mt-6 border-t border-neutral-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            {prevSequenceDoc ? (
+              <button
+                type="button"
+                onClick={() => handleNavigateGraphDocument(prevSequenceDoc.id)}
+                className="flex-1 flex items-center gap-2.5 p-3.5 rounded-2xl bg-neutral-950 hover:bg-neutral-900 border border-neutral-800 hover:border-indigo-500/40 text-left transition-colors cursor-pointer"
+              >
+                <ChevronLeft className="w-4 h-4 text-indigo-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-neutral-500">
+                    Previous ({String(activeSequenceIndex).padStart(2, '0')} / {String(jottingGraphDocs.length).padStart(2, '0')})
+                  </div>
+                  <div className="text-xs font-semibold text-white truncate">
+                    {(prevSequenceDoc.title || 'Untitled Jotting').replace(/\.md$/i, '')}
+                  </div>
+                </div>
+              </button>
+            ) : (
+              <div className="hidden sm:block flex-1" />
+            )}
+
+            {nextSequenceDoc ? (
+              <button
+                type="button"
+                onClick={() => handleNavigateGraphDocument(nextSequenceDoc.id)}
+                className="flex-1 flex items-center justify-end gap-2.5 p-3.5 rounded-2xl bg-neutral-950 hover:bg-neutral-900 border border-neutral-800 hover:border-indigo-500/40 text-right transition-colors cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-neutral-500">
+                    Next ({String(activeSequenceIndex + 2).padStart(2, '0')} / {String(jottingGraphDocs.length).padStart(2, '0')})
+                  </div>
+                  <div className="text-xs font-semibold text-white truncate">
+                    {(nextSequenceDoc.title || 'Untitled Jotting').replace(/\.md$/i, '')}
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-indigo-400 shrink-0" />
+              </button>
+            ) : (
+              <div className="hidden sm:block flex-1" />
+            )}
+          </div>
+        )}
         </div>
         </div>
       </div>

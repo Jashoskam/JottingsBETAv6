@@ -1751,7 +1751,7 @@ print(f"Damped frequency: {omega_d:.3f} rad/s")`}
 
           {/* Brand Signature Strip */}
           <div className="pt-6 border-t border-sky-200/[0.12] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <AppLogo variant="wordmark" size="md" />
+            <AppLogo variant="wordmark" size="md" theme="dark" />
             <div className="text-xs sm:text-sm text-sky-100/75">
               Living Knowledge Architecture by {COMPANY_DETAILS.parentCompany}
             </div>

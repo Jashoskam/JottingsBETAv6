@@ -6374,15 +6374,25 @@ app.get("/api/public/jotting/:slugOrId", publicReadRateLimiter, optionalAuth, as
       if (safeList.length > 0) {
         graphDocuments = safeList.some((d: any) => d.id === safeMatchedDoc.id)
           ? safeList
-          : [safeMatchedDoc, ...safeList];
+          : isShareTimestampActive(getEffectiveRowExpiry(matchedRow, "tree"))
+          ? [safeMatchedDoc, ...safeList]
+          : safeList;
       }
     }
+
+    graphDocuments = [...graphDocuments].sort((a: any, b: any) => {
+      const aRaw = getPropValue(a, "__unison_tree_context_order__");
+      const bRaw = getPropValue(b, "__unison_tree_context_order__");
+      const aOrd = aRaw !== undefined && Number.isFinite(Number(aRaw)) ? Number(aRaw) : Number.MAX_SAFE_INTEGER;
+      const bOrd = bRaw !== undefined && Number.isFinite(Number(bRaw)) ? Number(bRaw) : Number.MAX_SAFE_INTEGER;
+      return aOrd - bOrd;
+    });
 
     const treeRootId = getPropValue(matchedRow, "__unison_tree_root_doc_id__");
     const requestedNoteDoc =
       (noteParam ? graphDocuments.find((d: any) => d.id === noteParam) : undefined) ||
       (treeRootId ? graphDocuments.find((d: any) => d.id === treeRootId) : undefined);
-    const initialDoc = requestedNoteDoc || safeMatchedDoc;
+    const initialDoc = requestedNoteDoc || graphDocuments[0] || safeMatchedDoc;
 
     return res.json({
       document: initialDoc,
@@ -7072,6 +7082,7 @@ app.post("/api/live/publish-workspace", requireAuth, async (req: AuthenticatedRe
         body.contextMode === "context" || body.contextMode === "custom" || body.contextMode === "all"
           ? body.contextMode
           : "all",
+      contextDocIds: body.contextDocIds,
       selectedDocIds: body.selectedDocIds,
       documents: body.documents,
     });
@@ -7140,8 +7151,15 @@ app.post("/api/live/publish-jotting", requireAuth, async (req: AuthenticatedRequ
       workspaceId: typeof body.workspaceId === "string" ? body.workspaceId : "",
       workspaceName: typeof body.workspaceName === "string" ? body.workspaceName : "My Workspace",
       title: typeof body.title === "string" ? body.title : "Untitled Jotting",
+      author: typeof body.author === "string" ? body.author : undefined,
+      type: typeof body.type === "string" ? body.type : undefined,
       summary: typeof body.summary === "string" ? body.summary : undefined,
       tags: body.tags,
+      properties: body.properties,
+      notepads: body.notepads,
+      pageLayout: body.pageLayout,
+      createdAt: typeof body.createdAt === "string" ? body.createdAt : undefined,
+      updatedAt: typeof body.updatedAt === "string" ? body.updatedAt : undefined,
       requestedSlug: typeof body.requestedSlug === "string" ? body.requestedSlug : undefined,
       blocks: body.blocks,
     });

@@ -1400,6 +1400,7 @@ const FILE_SHARE_EXPIRES_PROP = '__unison_file_share_expires_at__';
 const TREE_SHARE_SLUG_PROP = '__unison_tree_share_slug__';
 const TREE_SHARE_EXPIRES_PROP = '__unison_tree_share_expires_at__';
 const TREE_ROOT_DOC_PROP = '__unison_tree_root_doc_id__';
+const TREE_CONTEXT_ORDER_PROP = '__unison_tree_context_order__';
 
 const SYSTEM_PROP_KEYS = new Set([
   TRASH_PROP_AT,
@@ -1410,6 +1411,7 @@ const SYSTEM_PROP_KEYS = new Set([
   TREE_SHARE_SLUG_PROP,
   TREE_SHARE_EXPIRES_PROP,
   TREE_ROOT_DOC_PROP,
+  TREE_CONTEXT_ORDER_PROP,
   SYSTEM_LOCAL_REV_PROP,
   SYSTEM_CONTENT_HASH_PROP,
 ]);
@@ -1424,6 +1426,7 @@ export function mapRowToJotDocument(row: any): JotDocument {
   const treeShareSlugProp = rawProps.find((p: any) => p?.key === TREE_SHARE_SLUG_PROP);
   const treeShareExpiresProp = rawProps.find((p: any) => p?.key === TREE_SHARE_EXPIRES_PROP);
   const treeRootDocProp = rawProps.find((p: any) => p?.key === TREE_ROOT_DOC_PROP);
+  const treeContextOrderProp = rawProps.find((p: any) => p?.key === TREE_CONTEXT_ORDER_PROP);
   const cleanedProps = rawProps.filter((p: any) => !SYSTEM_PROP_KEYS.has(p?.key));
 
   const isDeleted =
@@ -1459,6 +1462,14 @@ export function mapRowToJotDocument(row: any): JotDocument {
   const resolvedTreeRootDocId =
     row.tree_root_doc_id ||
     (treeRootDocProp?.value ? String(treeRootDocProp.value) : undefined);
+  const rawOrderVal =
+    typeof row.tree_context_order === 'number'
+      ? row.tree_context_order
+      : treeContextOrderProp?.value !== undefined
+      ? Number(treeContextOrderProp.value)
+      : NaN;
+  const resolvedTreeContextOrder =
+    Number.isFinite(rawOrderVal) && rawOrderVal >= 0 ? rawOrderVal : undefined;
 
   return {
     id: row.id,
@@ -1481,6 +1492,7 @@ export function mapRowToJotDocument(row: any): JotDocument {
     ...(resolvedTreeShareSlug ? { treeShareSlug: resolvedTreeShareSlug } : {}),
     ...(resolvedTreeShareExpiresAt ? { treeShareExpiresAt: resolvedTreeShareExpiresAt } : {}),
     ...(resolvedTreeRootDocId ? { treeRootDocId: resolvedTreeRootDocId } : {}),
+    ...(resolvedTreeContextOrder !== undefined ? { treeContextOrder: resolvedTreeContextOrder } : {}),
     updatedBy: row.updated_by || undefined,
     revision: typeof row.revision === 'number' ? row.revision : Number(row.revision) || 1,
     ...(isDeleted ? { isDeleted: true } : {}),
@@ -1532,6 +1544,9 @@ function buildJottingPayloads(userId: string, doc: JotDocument) {
       : []),
     ...(doc.treeRootDocId
       ? [{ id: '__sys_tree_root_doc__', key: TREE_ROOT_DOC_PROP, type: 'text' as const, value: doc.treeRootDocId }]
+      : []),
+    ...(typeof doc.treeContextOrder === 'number' && Number.isFinite(doc.treeContextOrder)
+      ? [{ id: '__sys_tree_context_order__', key: TREE_CONTEXT_ORDER_PROP, type: 'number' as const, value: doc.treeContextOrder }]
       : []),
   ];
   const serializedProps = [
@@ -3201,6 +3216,7 @@ export interface UserAppStatePayload {
     currentDocId?: string;
     openTabDocIds?: string[];
     workspaceContextByWs?: Record<string, string[]>;
+    workspaceContextUpdatedAtByWs?: Record<string, number>;
   };
   bookmarkedDocIds?: string[];
   customTemplates?: any[];
@@ -3758,6 +3774,118 @@ export function buildViewerShareUrl(shareSlugOrId: string, noteDocId?: string): 
   return url.toString();
 }
 
+export function mergeWorkspaceContextStates(
+  localMap: Record<string, string[]> = {},
+  localMeta: Record<string, number> = {},
+  remoteMap: Record<string, string[]> = {},
+  remoteMeta: Record<string, number> = {}
+): {
+  mergedMap: Record<string, string[]>;
+  mergedMeta: Record<string, number>;
+  localWonAny: boolean;
+} {
+  const cleanIds = (list: unknown): string[] => {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const id of list) {
+      if (typeof id === 'string') {
+        const trimmed = id.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          out.push(trimmed);
+        }
+      }
+    }
+    return out;
+  };
+
+  const allWsIds = new Set<string>([
+    ...Object.keys(localMap || {}),
+    ...Object.keys(remoteMap || {}),
+  ]);
+  const mergedMap: Record<string, string[]> = {};
+  const mergedMeta: Record<string, number> = {};
+  let localWonAny = false;
+
+  for (const wsId of allWsIds) {
+    const hasLocal = Object.prototype.hasOwnProperty.call(localMap || {}, wsId);
+    const hasRemote = Object.prototype.hasOwnProperty.call(remoteMap || {}, wsId);
+    const localIds = hasLocal ? cleanIds(localMap[wsId]) : [];
+    const remoteIds = hasRemote ? cleanIds(remoteMap[wsId]) : [];
+    const lTs = typeof localMeta?.[wsId] === 'number' && Number.isFinite(localMeta[wsId]) ? localMeta[wsId] : 0;
+    const rTs = typeof remoteMeta?.[wsId] === 'number' && Number.isFinite(remoteMeta[wsId]) ? remoteMeta[wsId] : 0;
+
+    if (lTs > rTs) {
+      mergedMap[wsId] = localIds;
+      mergedMeta[wsId] = lTs;
+      localWonAny = true;
+    } else if (rTs > lTs) {
+      mergedMap[wsId] = remoteIds;
+      mergedMeta[wsId] = rTs;
+    } else if (hasLocal && localIds.length > 0 && (!hasRemote || remoteIds.length === 0)) {
+      mergedMap[wsId] = localIds;
+      mergedMeta[wsId] = lTs;
+      localWonAny = true;
+    } else if (hasRemote) {
+      mergedMap[wsId] = remoteIds;
+      mergedMeta[wsId] = rTs;
+    } else if (hasLocal) {
+      mergedMap[wsId] = localIds;
+      mergedMeta[wsId] = lTs;
+      localWonAny = true;
+    }
+  }
+
+  return { mergedMap, mergedMeta, localWonAny };
+}
+
+export function resolveStrictTreeShareCandidates(
+  rootDoc: Pick<JotDocument, 'id' | 'workspaceId' | 'treeShareSlug'>,
+  allDocs: JotDocument[],
+  contextDocIds?: string[],
+  targetTreeSlug?: string
+): { included: JotDocument[]; excludedFromTree: JotDocument[] } {
+  const activeDocs = (allDocs || []).filter((d) => d && !d.isDeleted);
+  const activeJottings = activeDocs.filter((d) => isMarkdownJottingDoc(d));
+
+  if (contextDocIds !== undefined) {
+    const byId = new Map<string, JotDocument>();
+    for (const d of activeJottings) {
+      byId.set(d.id, d);
+    }
+    const seen = new Set<string>();
+    const included: JotDocument[] = [];
+    for (const rawId of contextDocIds) {
+      if (typeof rawId !== 'string') continue;
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      const match = byId.get(id);
+      if (match) {
+        seen.add(id);
+        included.push(match);
+      }
+    }
+    const excludedFromTree = activeDocs.filter((d) => {
+      if (seen.has(d.id)) return false;
+      const sameWorkspace = rootDoc.workspaceId
+        ? d.workspaceId === rootDoc.workspaceId
+        : !d.workspaceId;
+      const sameTreeSlug = Boolean(targetTreeSlug && d.treeShareSlug === targetTreeSlug);
+      return sameWorkspace || sameTreeSlug;
+    });
+    return { included, excludedFromTree };
+  }
+
+  const fallbackIncluded = collectTreeJottingDocs(rootDoc as JotDocument, activeJottings);
+  const fallbackIds = new Set(fallbackIncluded.map((d) => d.id));
+  const excludedFromTree = activeDocs.filter((d) => {
+    if (fallbackIds.has(d.id)) return false;
+    return Boolean(targetTreeSlug && d.treeShareSlug === targetTreeSlug);
+  });
+  return { included: fallbackIncluded, excludedFromTree };
+}
+
 function collectTreeJottingDocs(rootDoc: JotDocument, allDocs: JotDocument[]): JotDocument[] {
   const activeJottings = (allDocs || []).filter((d) => isMarkdownJottingDoc(d));
   if (!activeJottings.some((d) => d.id === rootDoc.id) && isMarkdownJottingDoc(rootDoc)) {
@@ -3798,7 +3926,7 @@ function collectTreeJottingDocs(rootDoc: JotDocument, allDocs: JotDocument[]): J
 export async function publishDocumentForViewer(
   userId: string,
   doc: JotDocument,
-  options?: { scope?: 'file' | 'tree'; allDocs?: JotDocument[] }
+  options?: { scope?: 'file' | 'tree'; allDocs?: JotDocument[]; contextDocIds?: string[] }
 ): Promise<{
   updatedDoc: JotDocument;
   updatedDocs: JotDocument[];
@@ -3808,8 +3936,9 @@ export async function publishDocumentForViewer(
   treeShareUrl: string;
   syncedToCloud: boolean;
   shareScope: 'file' | 'tree';
+  sharedCount: number;
   expiresAt: string;
-}> {
+} | null> {
   const syncUserId = resolveSyncUserId(userId);
   const shareScope: 'file' | 'tree' = options?.scope === 'tree' ? 'tree' : 'file';
   const nowMs = Date.now();
@@ -3843,22 +3972,37 @@ export async function publishDocumentForViewer(
       treeShareUrl: buildViewerShareUrl(assignedTreeSlug),
       syncedToCloud,
       shareScope: 'file',
+      sharedCount: 1,
       expiresAt: expiresAtIso,
     };
   }
 
-  // Entire file tree with all links & backlinks: assign the exact same permanent tree link across all tree docs
-  const candidateDocs = collectTreeJottingDocs(doc, allDocs);
+  // Entire file tree share: include ONLY documents in the user's Workspace Context block (when provided)
   const existingTreeSlug =
     doc.treeShareSlug ||
-    candidateDocs.find(
+    allDocs.find(
       (d) =>
         Boolean(d.treeShareSlug) &&
         (doc.workspaceId ? d.workspaceId === doc.workspaceId : !d.workspaceId)
     )?.treeShareSlug ||
     getPermanentTreeShareSlug(syncUserId, doc.workspaceId);
 
-  const updatedDocs: JotDocument[] = candidateDocs.map((d) => ({
+  const { included: candidateDocs, excludedFromTree } = resolveStrictTreeShareCandidates(
+    doc,
+    allDocs,
+    options?.contextDocIds,
+    existingTreeSlug
+  );
+
+  if (options?.contextDocIds !== undefined && candidateDocs.length === 0) {
+    return null;
+  }
+
+  const effectiveRootDocId = candidateDocs.some((d) => d.id === doc.id)
+    ? doc.id
+    : candidateDocs[0]?.id || doc.id;
+
+  const includedUpdatedDocs: JotDocument[] = candidateDocs.map((d, idx) => ({
     ...d,
     isPublic: true,
     shareSlug: getPermanentFileShareSlug(d),
@@ -3866,23 +4010,56 @@ export async function publishDocumentForViewer(
     shareExpiresAt: expiresAtIso,
     treeShareSlug: existingTreeSlug,
     treeShareExpiresAt: expiresAtIso,
-    treeRootDocId: doc.id,
+    treeRootDocId: effectiveRootDocId,
+    treeContextOrder: idx,
     updatedAt: nowIso,
     updatedBy: CLIENT_INSTANCE_ID,
   }));
 
-  const updatedDoc = updatedDocs.find((d) => d.id === doc.id) || {
-    ...doc,
-    isPublic: true,
-    shareSlug: fileSlug,
-    shareScope: 'tree',
-    shareExpiresAt: expiresAtIso,
-    treeShareSlug: existingTreeSlug,
-    treeShareExpiresAt: expiresAtIso,
-    treeRootDocId: doc.id,
-    updatedAt: nowIso,
-    updatedBy: CLIENT_INSTANCE_ID,
-  };
+  // Strip tree-share metadata from non-context workspace docs so ONLY context-block docs appear in Share Mode
+  const excludedUpdatedDocs: JotDocument[] = excludedFromTree
+    .filter(
+      (d) =>
+        Boolean(d.treeShareExpiresAt) ||
+        Boolean(d.treeShareSlug && d.treeShareSlug === existingTreeSlug) ||
+        d.shareScope === 'tree' ||
+        typeof d.treeContextOrder === 'number'
+    )
+    .map((d) => {
+      const keepFile = isFileShareActive(d, nowMs);
+      const fileExp = keepFile ? getEffectiveFileShareExpiry(d) : undefined;
+      return {
+        ...d,
+        shareSlug: getPermanentFileShareSlug(d),
+        treeShareSlug: undefined,
+        treeShareExpiresAt: undefined,
+        treeRootDocId: undefined,
+        treeContextOrder: undefined,
+        isPublic: keepFile,
+        shareScope: keepFile ? 'file' : undefined,
+        shareExpiresAt: fileExp,
+        updatedAt: nowIso,
+        updatedBy: CLIENT_INSTANCE_ID,
+      };
+    });
+
+  const updatedDocs = [...includedUpdatedDocs, ...excludedUpdatedDocs];
+  const updatedDoc =
+    includedUpdatedDocs.find((d) => d.id === doc.id) ||
+    excludedUpdatedDocs.find((d) => d.id === doc.id) ||
+    includedUpdatedDocs[0] || {
+      ...doc,
+      isPublic: true,
+      shareSlug: fileSlug,
+      shareScope: 'tree' as const,
+      shareExpiresAt: expiresAtIso,
+      treeShareSlug: existingTreeSlug,
+      treeShareExpiresAt: expiresAtIso,
+      treeRootDocId: effectiveRootDocId,
+      treeContextOrder: 0,
+      updatedAt: nowIso,
+      updatedBy: CLIENT_INSTANCE_ID,
+    };
 
   // Update local cache immediately
   try {
@@ -3912,6 +4089,7 @@ export async function publishDocumentForViewer(
     treeShareUrl: buildViewerShareUrl(existingTreeSlug),
     syncedToCloud,
     shareScope: 'tree',
+    sharedCount: includedUpdatedDocs.length,
     expiresAt: expiresAtIso,
   };
 }
@@ -4098,9 +4276,14 @@ export async function fetchPublicSharedDocumentWithGraph(
             expired: false,
           };
         }
-        const fullGraph = mappedGraph.some((d) => d.id === mappedDoc.id)
+        const rawFullGraph = mappedGraph.some((d) => d.id === mappedDoc.id)
           ? mappedGraph
           : [mappedDoc, ...mappedGraph];
+        const fullGraph = [...rawFullGraph].sort((a, b) => {
+          const ao = typeof a.treeContextOrder === 'number' ? a.treeContextOrder : Number.MAX_SAFE_INTEGER;
+          const bo = typeof b.treeContextOrder === 'number' ? b.treeContextOrder : Number.MAX_SAFE_INTEGER;
+          return ao - bo;
+        });
         const targetInitial =
           (noteId ? fullGraph.find((d) => d.id === noteId) : undefined) ||
           (mappedDoc.treeRootDocId ? fullGraph.find((d) => d.id === mappedDoc.treeRootDocId) : undefined) ||
@@ -4292,6 +4475,11 @@ export async function fetchPublicSharedDocumentWithGraph(
               }
             } catch {}
           }
+          treeDocs = [...treeDocs].sort((a, b) => {
+            const ao = typeof a.treeContextOrder === 'number' ? a.treeContextOrder : Number.MAX_SAFE_INTEGER;
+            const bo = typeof b.treeContextOrder === 'number' ? b.treeContextOrder : Number.MAX_SAFE_INTEGER;
+            return ao - bo;
+          });
           const initialDoc = resolveDocFromTree(treeDocs, { ...mapped, shareScope: 'tree' });
           return { document: initialDoc, graphDocuments: treeDocs, expired: false };
         }
@@ -4355,9 +4543,14 @@ export async function fetchPublicSharedDocumentWithGraph(
               return d.treeShareSlug ? d.treeShareSlug === targetTreeSlug : sameWorkspace;
             })
             .map((d) => ({ ...d, shareScope: 'tree' as const }));
-          const fullTree = treeDocs.some((d) => d.id === matched.id)
+          const rawFullTree = treeDocs.some((d) => d.id === matched.id)
             ? treeDocs
             : [{ ...matched, shareScope: 'tree' as const }, ...treeDocs];
+          const fullTree = [...rawFullTree].sort((a, b) => {
+            const ao = typeof a.treeContextOrder === 'number' ? a.treeContextOrder : Number.MAX_SAFE_INTEGER;
+            const bo = typeof b.treeContextOrder === 'number' ? b.treeContextOrder : Number.MAX_SAFE_INTEGER;
+            return ao - bo;
+          });
           const initialDoc = resolveDocFromTree(fullTree, { ...matched, shareScope: 'tree' });
           return { document: initialDoc, graphDocuments: fullTree, expired: false };
         }

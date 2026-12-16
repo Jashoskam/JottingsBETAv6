@@ -161,8 +161,8 @@ import {
   unpublishDocumentShare,
   isTreeShareActive,
   getPermanentFileShareSlug,
-  getEffectiveTreeShareExpiry,
-  getAssignedTreeShareSlug,
+  mergeWorkspaceContextStates,
+  resolveStrictTreeShareCandidates,
   signOut, 
   fetchUserNotebooks, 
   reconcileNotebooksWithSupabase,
@@ -2744,6 +2744,8 @@ function WorkspaceApp({
   const [leftPanelActiveTab, setLeftPanelActiveTab] = useState<LeftSidebarTab>('files');
   const getWorkspaceContextStorageKey = (uid: string) =>
     `jotting_workspace_context_v1_${uid || 'anon'}`;
+  const getWorkspaceContextMetaStorageKey = (uid: string) =>
+    `jotting_workspace_context_meta_v1_${uid || 'anon'}`;
   const readWorkspaceContextFromStorage = (uid: string): Record<string, string[]> => {
     if (!uid) return {};
     try {
@@ -2764,15 +2766,80 @@ function WorkspaceApp({
       return {};
     }
   };
-  const [workspaceContextByWs, setWorkspaceContextByWs] = useState<Record<string, string[]>>(() =>
-    cachedBootUser?.id ? readWorkspaceContextFromStorage(resolveSyncUserId(cachedBootUser.id)) : {}
-  );
-  useEffect(() => {
-    if (!user?.id) return;
+  const readWorkspaceContextMetaFromStorage = (uid: string): Record<string, number> => {
+    if (!uid) return {};
     try {
-      localStorage.setItem(getWorkspaceContextStorageKey(syncUserId), JSON.stringify(workspaceContextByWs));
+      const raw = localStorage.getItem(getWorkspaceContextMetaStorageKey(uid));
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const cleaned: Record<string, number> = {};
+      for (const [wsId, ts] of Object.entries(parsed)) {
+        if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+          cleaned[wsId] = ts;
+        }
+      }
+      return cleaned;
+    } catch {
+      return {};
+    }
+  };
+  const writeWorkspaceContextToStorage = (
+    uid: string,
+    contextMap: Record<string, string[]>,
+    metaMap: Record<string, number>
+  ) => {
+    if (!uid) return;
+    try {
+      localStorage.setItem(getWorkspaceContextStorageKey(uid), JSON.stringify(contextMap));
+      localStorage.setItem(getWorkspaceContextMetaStorageKey(uid), JSON.stringify(metaMap));
     } catch {}
+  };
+
+  const bootContextUid = cachedBootUser?.id ? resolveSyncUserId(cachedBootUser.id) : '';
+  const [workspaceContextByWs, setWorkspaceContextByWs] = useState<Record<string, string[]>>(() =>
+    bootContextUid ? readWorkspaceContextFromStorage(bootContextUid) : {}
+  );
+  const workspaceContextByWsRef = useRef<Record<string, string[]>>(workspaceContextByWs);
+  workspaceContextByWsRef.current = workspaceContextByWs;
+  const workspaceContextUpdatedAtRef = useRef<Record<string, number>>(
+    bootContextUid ? readWorkspaceContextMetaFromStorage(bootContextUid) : {}
+  );
+  const hydratedContextUidRef = useRef<string | null>(bootContextUid || null);
+  const contextCloudSaveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!user?.id) {
+      hydratedContextUidRef.current = null;
+      return;
+    }
+    const uid = resolveSyncUserId(user.id);
+    if (!uid) return;
+    if (hydratedContextUidRef.current !== uid) {
+      const storedMap = readWorkspaceContextFromStorage(uid);
+      const storedMeta = readWorkspaceContextMetaFromStorage(uid);
+      const currentMem = workspaceContextByWsRef.current;
+      const { mergedMap, mergedMeta, localWonAny } = mergeWorkspaceContextStates(
+        currentMem,
+        workspaceContextUpdatedAtRef.current,
+        storedMap,
+        storedMeta
+      );
+      workspaceContextUpdatedAtRef.current = mergedMeta;
+      workspaceContextByWsRef.current = mergedMap;
+      hydratedContextUidRef.current = uid;
+      setWorkspaceContextByWs(mergedMap);
+      if (localWonAny) {
+        writeWorkspaceContextToStorage(uid, mergedMap, mergedMeta);
+      }
+      return;
+    }
+    writeWorkspaceContextToStorage(uid, workspaceContextByWs, workspaceContextUpdatedAtRef.current);
   }, [workspaceContextByWs, user?.id, syncUserId]);
+
+  const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(false);
+  const [rightPanelActiveTab, setRightPanelActiveTab] = useState<string>('outline');
+  const [isCodeRunnerMaximized, setIsCodeRunnerMaximized] = useState<boolean>(false);
 
   const handleUpdateWorkspaceContext = React.useCallback(
     (workspaceId: string, nextDocIds: string[]) => {
@@ -2785,17 +2852,131 @@ function WorkspaceApp({
           deduped.push(id);
         }
       }
-      setWorkspaceContextByWs((prev) => ({
-        ...prev,
+      const nowMs = Date.now();
+      const nextMap: Record<string, string[]> = {
+        ...workspaceContextByWsRef.current,
         [targetWsId]: deduped,
-      }));
-    },
-    []
-  );
+      };
+      const nextMeta: Record<string, number> = {
+        ...workspaceContextUpdatedAtRef.current,
+        [targetWsId]: nowMs,
+      };
 
-  const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(false);
-  const [rightPanelActiveTab, setRightPanelActiveTab] = useState<string>('outline');
-  const [isCodeRunnerMaximized, setIsCodeRunnerMaximized] = useState<boolean>(false);
+      workspaceContextByWsRef.current = nextMap;
+      workspaceContextUpdatedAtRef.current = nextMeta;
+      setWorkspaceContextByWs(nextMap);
+
+      const activeUid = resolveSyncUserId(userRef.current?.id);
+      if (activeUid) {
+        hydratedContextUidRef.current = activeUid;
+        writeWorkspaceContextToStorage(activeUid, nextMap, nextMeta);
+      }
+
+      // Promptly persist context choice to cloud user_app_state so quick reloads never lose it
+      if (isAuthenticatedSyncUser(activeUid)) {
+        if (contextCloudSaveTimerRef.current !== null) {
+          window.clearTimeout(contextCloudSaveTimerRef.current);
+        }
+        contextCloudSaveTimerRef.current = window.setTimeout(async () => {
+          contextCloudSaveTimerRef.current = null;
+          if (!isAuthenticatedSyncUser(activeUid)) return;
+          const payload = buildCurrentAppStatePayload({
+            uiState: {
+              isLeftPanelOpen,
+              isRightPanelOpen,
+              isRulerVisible,
+              showDetailedRuler,
+              currentDocId: currentDocIdRef.current,
+              openTabDocIds,
+              workspaceContextByWs: workspaceContextByWsRef.current,
+              workspaceContextUpdatedAtByWs: workspaceContextUpdatedAtRef.current,
+            },
+          });
+          const fp = JSON.stringify(payload);
+          if (isOffline || !navigator.onLine) {
+            enqueueOfflineAction({
+              type: 'SAVE_APP_STATE',
+              userId: activeUid,
+              entityId: activeUid,
+              payload,
+            });
+            setOfflineQueueLength(getOfflineQueue().length);
+            return;
+          }
+          const ok = await saveUserAppState(activeUid, payload);
+          if (ok || isCloudTableMissing('user_app_state')) {
+            lastSavedAppStateFpRef.current = fp;
+            removeOfflineActionsByTargets([{ domain: 'app_state' }]);
+            setOfflineQueueLength(getOfflineQueue().length);
+          } else {
+            enqueueOfflineAction({
+              type: 'SAVE_APP_STATE',
+              userId: activeUid,
+              entityId: activeUid,
+              payload,
+            });
+            setOfflineQueueLength(getOfflineQueue().length);
+          }
+        }, 200);
+      }
+
+      // If this workspace currently has an active Share Mode tree, keep Share Mode strictly synced to this context block
+      if (isProCloudMode) {
+        const liveActiveDocs = latestDocumentsRef.current.filter((d) => !d.isDeleted);
+        const activeTreeDoc = liveActiveDocs.find(
+          (d) => (d.workspaceId || workspaces[0]?.id) === targetWsId && isTreeShareActive(d)
+        );
+        if (activeTreeDoc) {
+          void (async () => {
+            const firstContextDoc = deduped
+              .map((id) => liveActiveDocs.find((d) => d.id === id))
+              .find((d): d is JotDocument => Boolean(d));
+
+            const syncResult = firstContextDoc
+              ? await publishDocumentForViewer(activeUid, firstContextDoc, {
+                  scope: 'tree',
+                  allDocs: liveActiveDocs,
+                  contextDocIds: deduped,
+                })
+              : await unpublishDocumentShare(activeUid, activeTreeDoc, {
+                  scope: 'tree',
+                  allDocs: liveActiveDocs,
+                });
+
+            if (!syncResult) return;
+            const updatedById = new Map(syncResult.updatedDocs.map((d) => [d.id, d]));
+            const syncedSet = new Set(syncResult.syncedIds || []);
+            syncResult.updatedDocs.forEach((d) => {
+              const nextRev = bumpDocLocalRevision(d.id);
+              saveTempDocDraft(d, activeUid, nextRev);
+              if (syncedSet.has(d.id)) {
+                markDocRevisionSyncedToCloud(d.id, nextRev);
+                lastSavedContentRef.current[d.id] = getDocFingerprint(d);
+                dirtyDocIdsRef.current.delete(d.id);
+              } else {
+                markLocalDirty(d.id);
+                enqueueOfflineAction({ type: 'SAVE_DOC', userId: activeUid, entityId: d.id, docData: d });
+              }
+            });
+            const nextSnapshot = latestDocumentsRef.current.map((d) => updatedById.get(d.id) || d);
+            latestDocumentsRef.current = nextSnapshot;
+            flushLocalDocsNow(nextSnapshot);
+            setDocuments(nextSnapshot);
+          })();
+        }
+      }
+    },
+    [
+      isProCloudMode,
+      isOffline,
+      isLeftPanelOpen,
+      isRightPanelOpen,
+      isRulerVisible,
+      showDetailedRuler,
+      openTabDocIds,
+      workspaces,
+    ]
+  );
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -3281,7 +3462,8 @@ function WorkspaceApp({
       showDetailedRuler,
       currentDocId,
       openTabDocIds,
-      workspaceContextByWs,
+      workspaceContextByWs: workspaceContextByWsRef.current,
+      workspaceContextUpdatedAtByWs: workspaceContextUpdatedAtRef.current,
     },
     bookmarkedDocIds,
     customTemplates,
@@ -3296,6 +3478,9 @@ function WorkspaceApp({
 
   const applyRemoteAppState = (remoteState: UserAppStatePayload) => {
     isApplyingRemoteAppStateRef.current = true;
+    let localContextWon = false;
+    let resolvedMergedContext = workspaceContextByWsRef.current;
+    let resolvedMergedMeta = workspaceContextUpdatedAtRef.current;
     try {
       const remoteLegalVerifications = (remoteState.settings as any)?.legalVerifications;
       if (remoteLegalVerifications && typeof remoteLegalVerifications === 'object') {
@@ -3346,24 +3531,43 @@ function WorkspaceApp({
         if (typeof remoteState.uiState.showDetailedRuler === 'boolean') {
           setShowDetailedRuler(remoteState.uiState.showDetailedRuler);
         }
-        if (
+        const remoteCtxRaw =
           remoteState.uiState.workspaceContextByWs &&
           typeof remoteState.uiState.workspaceContextByWs === 'object' &&
           !Array.isArray(remoteState.uiState.workspaceContextByWs)
-        ) {
-          const normalizedContext: Record<string, string[]> = {};
-          for (const [wsId, list] of Object.entries(remoteState.uiState.workspaceContextByWs)) {
-            if (Array.isArray(list)) {
-              normalizedContext[wsId] = Array.from(
-                new Set(list.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
-              );
-            }
-          }
-          setWorkspaceContextByWs(normalizedContext);
-          try {
-            localStorage.setItem(getWorkspaceContextStorageKey(syncUserId), JSON.stringify(normalizedContext));
-          } catch {}
+            ? remoteState.uiState.workspaceContextByWs
+            : {};
+        const remoteMetaRaw =
+          remoteState.uiState.workspaceContextUpdatedAtByWs &&
+          typeof remoteState.uiState.workspaceContextUpdatedAtByWs === 'object' &&
+          !Array.isArray(remoteState.uiState.workspaceContextUpdatedAtByWs)
+            ? remoteState.uiState.workspaceContextUpdatedAtByWs
+            : {};
+        const activeUid = resolveSyncUserId(userRef.current?.id) || syncUserId;
+        const storedLocal = readWorkspaceContextFromStorage(activeUid);
+        const storedLocalMeta = readWorkspaceContextMetaFromStorage(activeUid);
+        const localBase = mergeWorkspaceContextStates(
+          workspaceContextByWsRef.current,
+          workspaceContextUpdatedAtRef.current,
+          storedLocal,
+          storedLocalMeta
+        );
+        const mergedResult = mergeWorkspaceContextStates(
+          localBase.mergedMap,
+          localBase.mergedMeta,
+          remoteCtxRaw,
+          remoteMetaRaw
+        );
+        resolvedMergedContext = mergedResult.mergedMap;
+        resolvedMergedMeta = mergedResult.mergedMeta;
+        localContextWon = mergedResult.localWonAny;
+        workspaceContextUpdatedAtRef.current = resolvedMergedMeta;
+        workspaceContextByWsRef.current = resolvedMergedContext;
+        if (activeUid) {
+          hydratedContextUidRef.current = activeUid;
+          writeWorkspaceContextToStorage(activeUid, resolvedMergedContext, resolvedMergedMeta);
         }
+        setWorkspaceContextByWs(resolvedMergedContext);
       }
       if (Array.isArray(remoteState.bookmarkedDocIds)) {
         setBookmarkedDocIds(remoteState.bookmarkedDocIds);
@@ -3404,29 +3608,32 @@ function WorkspaceApp({
                 ? { legalVerifications: preservedLegalVerificationsRef.current }
                 : {}),
             };
-      lastSavedAppStateFpRef.current = JSON.stringify({
-        settings: fpSettings,
-        theme: remoteState.theme || theme,
-        userPlan: remoteState.userPlan || userPlan,
-        editingMode: remoteState.editingMode || editingMode,
-        uiState: {
-          isLeftPanelOpen,
-          isRightPanelOpen,
-          isRulerVisible: remoteState.uiState?.isRulerVisible ?? isRulerVisible,
-          showDetailedRuler: remoteState.uiState?.showDetailedRuler ?? showDetailedRuler,
-          currentDocId,
-          openTabDocIds,
-          workspaceContextByWs: remoteState.uiState?.workspaceContextByWs ?? workspaceContextByWs,
-        },
-        bookmarkedDocIds: remoteState.bookmarkedDocIds ?? bookmarkedDocIds,
-        customTemplates: remoteState.customTemplates ?? customTemplates,
-        customPlugins: remoteState.customPlugins ?? getCustomPluginsFromLocalStorage(),
-        enabledPluginIds: remoteState.enabledPluginIds ?? getEnabledPluginsFromLocalStorage(),
-        attachments: remoteState.attachments ?? attachments,
-        selectedSourceIds: remoteState.selectedSourceIds ?? selectedSourceIds,
-        quickLinks: (remoteState.quickLinks && remoteState.quickLinks.length > 0) ? remoteState.quickLinks : quickLinks,
-        flashcards: (remoteState.flashcards && remoteState.flashcards.length > 0) ? remoteState.flashcards : flashcards,
-      });
+      lastSavedAppStateFpRef.current = localContextWon
+        ? ''
+        : JSON.stringify({
+            settings: fpSettings,
+            theme: remoteState.theme || theme,
+            userPlan: remoteState.userPlan || userPlan,
+            editingMode: remoteState.editingMode || editingMode,
+            uiState: {
+              isLeftPanelOpen,
+              isRightPanelOpen,
+              isRulerVisible: remoteState.uiState?.isRulerVisible ?? isRulerVisible,
+              showDetailedRuler: remoteState.uiState?.showDetailedRuler ?? showDetailedRuler,
+              currentDocId,
+              openTabDocIds,
+              workspaceContextByWs: resolvedMergedContext,
+              workspaceContextUpdatedAtByWs: resolvedMergedMeta,
+            },
+            bookmarkedDocIds: remoteState.bookmarkedDocIds ?? bookmarkedDocIds,
+            customTemplates: remoteState.customTemplates ?? customTemplates,
+            customPlugins: remoteState.customPlugins ?? getCustomPluginsFromLocalStorage(),
+            enabledPluginIds: remoteState.enabledPluginIds ?? getEnabledPluginsFromLocalStorage(),
+            attachments: remoteState.attachments ?? attachments,
+            selectedSourceIds: remoteState.selectedSourceIds ?? selectedSourceIds,
+            quickLinks: (remoteState.quickLinks && remoteState.quickLinks.length > 0) ? remoteState.quickLinks : quickLinks,
+            flashcards: (remoteState.flashcards && remoteState.flashcards.length > 0) ? remoteState.flashcards : flashcards,
+          });
     } finally {
       window.setTimeout(() => {
         isApplyingRemoteAppStateRef.current = false;
@@ -3496,7 +3703,11 @@ function WorkspaceApp({
         lastSavedContentRef.current = {};
         lastSavedWorkspaceRef.current = {};
         lastSavedAppStateFpRef.current = '';
-        setWorkspaceContextByWs(readWorkspaceContextFromStorage(activeUid));
+        hydratedContextUidRef.current = activeUid;
+        workspaceContextUpdatedAtRef.current = readWorkspaceContextMetaFromStorage(activeUid);
+        const loadedCtx = readWorkspaceContextFromStorage(activeUid);
+        workspaceContextByWsRef.current = loadedCtx;
+        setWorkspaceContextByWs(loadedCtx);
       }
 
       await ensureDefaultSyncUserProfile(explicitUser ?? user ?? null);
@@ -5872,17 +6083,6 @@ function WorkspaceApp({
     const defaultTitle = 'Untitled jotting';
     const chosenWsId = targetWorkspaceId || activeWorkspaceId || 'ws-default-my-workspace';
     const newId = `doc-${Date.now()}`;
-    const activeTreeSibling = latestDocumentsRef.current.find(
-      (d) => !d.isDeleted && d.workspaceId === chosenWsId && isTreeShareActive(d)
-    );
-    const inheritedTreeExp = activeTreeSibling
-      ? getEffectiveTreeShareExpiry(activeTreeSibling)
-      : undefined;
-    const inheritedTreeSlug = activeTreeSibling
-      ? activeTreeSibling.treeShareSlug ||
-        getAssignedTreeShareSlug(activeTreeSibling, syncUserId, latestDocumentsRef.current)
-      : undefined;
-
     const newDoc: JotDocument = {
       id: newId,
       title: defaultTitle,
@@ -5891,17 +6091,6 @@ function WorkspaceApp({
       updatedAt: new Date().toISOString(),
       tags: ['Jotting'],
       workspaceId: chosenWsId,
-      ...(activeTreeSibling && inheritedTreeSlug && inheritedTreeExp
-        ? {
-            isPublic: true,
-            shareSlug: getPermanentFileShareSlug({ id: newId, title: defaultTitle }),
-            shareScope: 'tree' as const,
-            shareExpiresAt: inheritedTreeExp,
-            treeShareSlug: inheritedTreeSlug,
-            treeShareExpiresAt: inheritedTreeExp,
-            treeRootDocId: activeTreeSibling.treeRootDocId || activeTreeSibling.id,
-          }
-        : {}),
       blocks: [
         {
           id: `b-banner-${Date.now()}`,
@@ -5992,19 +6181,6 @@ function WorkspaceApp({
     const parentDoc = parentDocId ? latestDocumentsRef.current.find((d) => d.id === parentDocId) : undefined;
     const chosenWsId = explicitWorkspaceId || parentDoc?.workspaceId || activeWorkspaceId || 'ws-default-my-workspace';
     const linkedDocId = `doc-${Date.now()}${isCanvasTitle ? '-mindmap' : ''}`;
-    const activeTreeSibling =
-      (parentDoc && isTreeShareActive(parentDoc) ? parentDoc : undefined) ||
-      latestDocumentsRef.current.find(
-        (d) => !d.isDeleted && d.workspaceId === chosenWsId && isTreeShareActive(d)
-      );
-    const inheritedTreeExp = activeTreeSibling
-      ? getEffectiveTreeShareExpiry(activeTreeSibling)
-      : undefined;
-    const inheritedTreeSlug = activeTreeSibling
-      ? activeTreeSibling.treeShareSlug ||
-        getAssignedTreeShareSlug(activeTreeSibling, syncUserId, latestDocumentsRef.current)
-      : undefined;
-
     const newDoc: JotDocument = {
       id: linkedDocId,
       title: defaultTitle,
@@ -6014,17 +6190,6 @@ function WorkspaceApp({
       tags: isCanvasTitle ? ['Mindmap', 'Canvas'] : parentDoc ? ['Concept', 'Linked'] : ['Jotting'],
       ...(isCanvasTitle ? { type: 'mindmap' } : {}),
       workspaceId: chosenWsId,
-      ...(activeTreeSibling && inheritedTreeSlug && inheritedTreeExp
-        ? {
-            isPublic: true,
-            shareSlug: getPermanentFileShareSlug({ id: linkedDocId, title: defaultTitle }),
-            shareScope: 'tree' as const,
-            shareExpiresAt: inheritedTreeExp,
-            treeShareSlug: inheritedTreeSlug,
-            treeShareExpiresAt: inheritedTreeExp,
-            treeRootDocId: activeTreeSibling.treeRootDocId || activeTreeSibling.id,
-          }
-        : {}),
       blocks:
         isCanvasTitle
           ? [
@@ -7533,15 +7698,18 @@ function WorkspaceApp({
         const wsObj = workspaces.find((w) => w.id === liveWs.workspaceId);
         if (!wsObj) continue;
         const mode = liveWs.contextMode || 'all';
+        const wsContextIds = workspaceContextByWs[wsObj.id] || [];
         const wsDocs = resolveLiveWorkspaceDocuments({
           workspaceId: wsObj.id,
           fallbackWorkspaceId: workspaces[0]?.id,
           allDocuments: activeDocsList,
           contextMode: mode,
-          workspaceContextDocIds: workspaceContextByWs[wsObj.id] || [],
+          workspaceContextDocIds: wsContextIds,
           selectedDocIds: liveWs.selectedDocIds,
         });
-        const fp = `ws:${wsObj.name}|${mode}|${(liveWs.selectedDocIds || []).join(',')}|${wsDocs
+        const fp = `ws:${wsObj.name}|${mode}|${wsContextIds.join(',')}|${(
+          liveWs.selectedDocIds || []
+        ).join(',')}|${wsDocs
           .map((d) => `${d.id}:${d.title}:${d.updatedAt}:${d.blocks?.length || 0}`)
           .join(',')}`;
         if (lastLiveSyncFingerprintsRef.current[`ws:${wsObj.id}`] === fp) continue;
@@ -7552,6 +7720,7 @@ function WorkspaceApp({
           description: liveWs.description,
           themeAccent: myProfile?.accentColor,
           contextMode: mode,
+          contextDocIds: wsContextIds,
           selectedDocIds: mode === 'custom' ? liveWs.selectedDocIds : undefined,
         });
         anySynced = true;
@@ -7562,7 +7731,7 @@ function WorkspaceApp({
         if (!docObj) continue;
         const fp = `doc:${docObj.title}|${docObj.updatedAt}|${docObj.blocks?.length || 0}|${(
           docObj.tags || []
-        ).join(',')}`;
+        ).join(',')}|${JSON.stringify(docObj.properties || [])}|${JSON.stringify(docObj.notepads || [])}`;
         if (lastLiveSyncFingerprintsRef.current[`doc:${docObj.id}`] === fp) continue;
         lastLiveSyncFingerprintsRef.current[`doc:${docObj.id}`] = fp;
         const wsName =
@@ -8258,9 +8427,31 @@ function WorkspaceApp({
     }
 
     const chosenScope: 'file' | 'tree' = scope || targetDoc.shareScope || 'file';
+    const targetWsId = targetDoc.workspaceId || activeWorkspaceId || workspaces[0]?.id || '';
+    const wsContextOrder =
+      (targetWsId ? workspaceContextByWsRef.current[targetWsId] : undefined) || [];
+
+    if (chosenScope === 'tree') {
+      const { included } = resolveStrictTreeShareCandidates(
+        targetDoc,
+        liveActiveDocs,
+        wsContextOrder
+      );
+      if (included.length === 0) {
+        setIsLeftPanelOpen(true);
+        setLeftPanelActiveTab('context');
+        setToastMessage(
+          'Add at least one note to the Workspace Context block first — Share Mode only shares notes inside Workspace Context.'
+        );
+        setTimeout(() => setToastMessage(null), 4000);
+        return null;
+      }
+    }
+
     const result = await publishDocumentForViewer(syncUserId, targetDoc, {
       scope: chosenScope,
       allDocs: liveActiveDocs,
+      contextDocIds: chosenScope === 'tree' ? wsContextOrder : undefined,
     });
     if (!result) return null;
 
@@ -8293,8 +8484,8 @@ function WorkspaceApp({
     setToastMessage(
       result.shareScope === 'tree'
         ? result.syncedToCloud
-          ? `Shared entire file tree (${result.updatedDocs.length} jottings) · Active for 7 days!`
-          : `Shared file tree (${result.syncedIds.length}/${result.updatedDocs.length} synced — retrying remaining...)`
+          ? `Shared Workspace Context (${result.sharedCount} note${result.sharedCount === 1 ? '' : 's'}) · Active for 7 days!`
+          : `Shared Workspace Context (${result.sharedCount} note${result.sharedCount === 1 ? '' : 's'} · syncing remaining...)`
         : result.syncedToCloud
         ? 'Single-file permanent link copied · Active for 7 days!'
         : 'Single-file permanent link copied (7d · cached locally until synced).'
@@ -8634,6 +8825,11 @@ function WorkspaceApp({
             userPlan={userPlan}
             workspaces={workspaces}
             activeWorkspaceId={activeWorkspaceId}
+            workspaceContextDocIds={workspaceContextByWs[activeWorkspaceId] || []}
+            onOpenWorkspaceContext={() => {
+              setIsLeftPanelOpen(true);
+              setLeftPanelActiveTab('context');
+            }}
             storageUsedBytes={storageUsedBytes}
             storageLimitBytes={storageLimitBytes}
             documentsCount={activeDocuments.length}
@@ -10423,7 +10619,15 @@ function WorkspaceApp({
   );
 }
 
-function ReadingModeGate({ viewParam }: { viewParam: string }) {
+function ReadingModeGate({
+  viewParam = '',
+  liveRoute,
+  onNavigatePortal,
+}: {
+  viewParam?: string;
+  liveRoute?: { kind: 'live-workspace' | 'live-jotting'; slug: string };
+  onNavigatePortal?: (queryOrPath: string) => void;
+}) {
   const [viewerUser, setViewerUser] = useState<UnisonUser | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
@@ -10491,7 +10695,7 @@ function ReadingModeGate({ viewParam }: { viewParam: string }) {
       active = false;
       subData?.subscription?.unsubscribe();
     };
-  }, [viewParam]);
+  }, [viewParam, liveRoute?.kind, liveRoute?.slug]);
 
   const performCloneAndOpenEditor = async (targetUser: UnisonUser, docToClone: JotDocument) => {
     const cloned = await cloneSharedDocumentToUserWorkspace(targetUser, docToClone);
@@ -10499,6 +10703,8 @@ function ReadingModeGate({ viewParam }: { viewParam: string }) {
       const url = new URL(window.location.href);
       url.searchParams.delete('view');
       url.searchParams.delete('share');
+      url.searchParams.delete('live-workspace');
+      url.searchParams.delete('live-jotting');
       url.searchParams.delete('note');
       url.searchParams.set('doc', cloned.id);
       window.location.assign(url.toString());
@@ -10511,7 +10717,7 @@ function ReadingModeGate({ viewParam }: { viewParam: string }) {
         fullScreen
         size="md"
         variant="write"
-        label="Loading shared jotting..."
+        label={liveRoute ? 'Loading live jotting...' : 'Loading shared jotting...'}
       />
     );
   }
@@ -10535,13 +10741,15 @@ function ReadingModeGate({ viewParam }: { viewParam: string }) {
             fullScreen
             size="md"
             variant="write"
-            label="Loading shared jotting..."
+            label={liveRoute ? 'Loading live jotting...' : 'Loading shared jotting...'}
           />
         }
       >
         <PublicDocumentViewer
           viewParam={viewParam}
+          liveRoute={liveRoute}
           viewerUser={viewerUser}
+          onNavigatePortal={onNavigatePortal}
           onCopyToWorkspace={async (docToClone) => {
             if (!viewerUser) {
               setPendingRemixDoc(docToClone);
@@ -11027,6 +11235,16 @@ export default function App() {
         >
           <EmbedCanvasHost {...embedConfig} />
         </Suspense>
+      </ErrorBoundary>
+    );
+  } else if (publicViewerRoute && (publicViewerRoute.kind === 'live-workspace' || publicViewerRoute.kind === 'live-jotting')) {
+    routeContent = (
+      <ErrorBoundary fallbackTitle="Live Reading View Error">
+        <ReadingModeGate
+          liveRoute={publicViewerRoute}
+          onNavigatePortal={(q) => navigatePortal(q)}
+        />
+        <BugFeedbackReporter />
       </ErrorBoundary>
     );
   } else if (publicViewerRoute) {

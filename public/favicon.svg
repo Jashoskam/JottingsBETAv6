@@ -1,12 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="16" fill="#030714"/>
-  <rect x="2" y="2" width="60" height="60" rx="14" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="2"/>
-  <path d="M22 18h14c6.627 0 12 5.373 12 12v4c0 6.627-5.373 12-12 12H24l-8 6V24c0-3.314 2.686-6 6-6z" fill="url(#jl-grad)"/>
-  <path d="M25 27h14M25 34h9" stroke="#030714" stroke-width="3.2" stroke-linecap="round"/>
-  <defs>
-    <linearGradient id="jl-grad" x1="16" y1="18" x2="48" y2="52" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#38BDF8"/>
-      <stop offset="1" stop-color="#6366F1"/>
-    </linearGradient>
-  </defs>
+  <rect width="64" height="64" rx="14" fill="#030714"/>
+  <path
+    d="M8 46 L14.5 39.5 C16.2 37.8 18.2 37.2 21 37.2 H23.5 C27.2 37.2 29 35.4 29 31.6 V26.8 C29 25.3 29.6 24.1 30.8 23 L38.6 15.6 C38.9 15.3 39.4 15.5 39.4 16 V32.2 C39.4 35.8 41.2 37.2 44.8 37.2 H47 C49.8 37.2 51.8 37.8 53.5 39.5 L60 46 H43.6 C38.2 46 34.9 42.7 34.4 36.8 L34.2 32.5 H33.4 L33.1 36.8 C32.6 42.7 29.3 46 23.9 46 H8 Z"
+    fill="#FFFFFF"
+  />
 </svg>

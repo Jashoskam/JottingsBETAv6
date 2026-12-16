@@ -1,110 +1,198 @@
-import { describe, it, expect } from 'vitest';
-import { JotDocument } from '../types';
+import { describe, it, expect, beforeEach } from 'vitest';
+import type { JotDocument } from '../types';
 import {
-  resolveWorkspaceContextSequence,
-  reorderWorkspaceContextIds,
-} from '../components/WorkspaceContextPanel';
-import { isMarkdownJottingDoc } from '../utils/wikilinkParser';
-import { resolveLiveWorkspaceDocuments } from '../lib/profileLiveApi';
+  mergeWorkspaceContextStates,
+  resolveStrictTreeShareCandidates,
+  publishDocumentForViewer,
+  isTreeShareActive,
+  isFileShareActive,
+} from '../lib/supabase';
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
 
 const makeDoc = (overrides: Partial<JotDocument>): JotDocument => ({
   id: 'doc-1',
-  title: 'Note',
-  author: 'User',
+  title: 'Untitled',
+  author: 'Author',
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
   tags: ['Jotting'],
-  blocks: [{ id: 'b-1', type: 'paragraph', content: 'Hello' }],
+  type: 'markdown',
+  blocks: [{ id: 'b-1', type: 'paragraph', content: 'Body' }],
   ...overrides,
 });
 
-describe('workspaceContext sequence logic', () => {
-  it('excludes non-markdown, canvas mindmaps, graph views, and trashed notes from the sequence', () => {
-    const docs: JotDocument[] = [
-      makeDoc({ id: 'md-1', title: '01 Intro' }),
-      makeDoc({ id: 'md-2', title: '02 Memory.md' }),
-      makeDoc({ id: 'canvas-1', title: 'Architecture.canvas', type: 'mindmap' }),
-      makeDoc({ id: 'doc-3-mindmap', title: 'Diagram' }),
-      makeDoc({ id: 'view-graph', title: 'Graph View' }),
-      makeDoc({ id: 'trashed-1', title: 'Deleted Note', isDeleted: true }),
-    ];
+describe('Workspace Context Persistence & Strict Context Share Mode', () => {
+  beforeEach(() => {
+    const storage = createMemoryStorage();
+    (globalThis as any).window = {
+      localStorage: storage,
+      location: { origin: 'https://jottinglabs.test', href: 'https://jottinglabs.test/' },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    };
+    (globalThis as any).localStorage = storage;
+  });
 
-    expect(isMarkdownJottingDoc(docs[0])).toBe(true);
-    expect(isMarkdownJottingDoc(docs[1])).toBe(true);
-    expect(isMarkdownJottingDoc(docs[2])).toBe(false);
-    expect(isMarkdownJottingDoc(docs[3])).toBe(false);
-    expect(isMarkdownJottingDoc(docs[4])).toBe(false);
-    expect(isMarkdownJottingDoc(docs[5])).toBe(false);
+  it('mergeWorkspaceContextStates preserves newer local choices and never lets empty remote wipe non-empty local context', () => {
+    // 1. Empty remote must never wipe non-empty local context (even without timestamps)
+    const preserved = mergeWorkspaceContextStates(
+      { 'ws-1': ['doc-z', 'doc-a'] },
+      {},
+      {},
+      {}
+    );
+    expect(preserved.mergedMap['ws-1']).toEqual(['doc-z', 'doc-a']);
+    expect(preserved.localWonAny).toBe(true);
 
-    const sequence = resolveWorkspaceContextSequence(
-      ['md-2', 'canvas-1', 'md-1', 'md-2', 'trashed-1', 'missing-id'],
-      docs
+    // 2. Intentional local clear (newer timestamp) beats older non-empty remote
+    const cleared = mergeWorkspaceContextStates(
+      { 'ws-1': [] },
+      { 'ws-1': 2000 },
+      { 'ws-1': ['doc-a', 'doc-b'] },
+      { 'ws-1': 1000 }
+    );
+    expect(cleared.mergedMap['ws-1']).toEqual([]);
+    expect(cleared.mergedMeta['ws-1']).toBe(2000);
+    expect(cleared.localWonAny).toBe(true);
+
+    // 3. Newer remote wins over older local
+    const remoteUpdated = mergeWorkspaceContextStates(
+      { 'ws-1': ['doc-a'] },
+      { 'ws-1': 1000 },
+      { 'ws-1': ['doc-c', 'doc-a', 'doc-c'] },
+      { 'ws-1': 3000 }
+    );
+    expect(remoteUpdated.mergedMap['ws-1']).toEqual(['doc-c', 'doc-a']);
+    expect(remoteUpdated.mergedMeta['ws-1']).toBe(3000);
+    expect(remoteUpdated.localWonAny).toBe(false);
+  });
+
+  it('resolveStrictTreeShareCandidates includes only active markdown notes in the context block in exact order', () => {
+    const docA = makeDoc({ id: 'doc-a', title: 'Alpha', workspaceId: 'ws-1' });
+    const docB = makeDoc({
+      id: 'doc-b',
+      title: 'Beta Excluded',
+      workspaceId: 'ws-1',
+      treeShareSlug: 'tree-user-ws-1',
+    });
+    const docZ = makeDoc({ id: 'doc-z', title: 'Zebra', workspaceId: 'ws-1' });
+    const docCanvas = makeDoc({
+      id: 'doc-canvas',
+      title: 'Map.canvas',
+      type: 'mindmap',
+      workspaceId: 'ws-1',
+    });
+    const docDeleted = makeDoc({
+      id: 'doc-del',
+      title: 'Deleted',
+      workspaceId: 'ws-1',
+      isDeleted: true,
+    });
+    const docOtherWs = makeDoc({
+      id: 'doc-other',
+      title: 'Other WS',
+      workspaceId: 'ws-2',
+    });
+
+    const { included, excludedFromTree } = resolveStrictTreeShareCandidates(
+      docB,
+      [docA, docB, docZ, docCanvas, docDeleted, docOtherWs],
+      ['doc-z', 'doc-canvas', 'doc-a', 'doc-del'],
+      'tree-user-ws-1'
     );
 
-    expect(sequence.map((d) => d.id)).toEqual(['md-2', 'md-1']);
+    expect(included.map((d) => d.id)).toEqual(['doc-z', 'doc-a']);
+    expect(excludedFromTree.map((d) => d.id)).toEqual(['doc-b', 'doc-canvas']);
   });
 
-  it('keeps explicit subset order without automatically including other directory files', () => {
-    const docs: JotDocument[] = [
-      makeDoc({ id: 'md-a', title: 'Alpha' }),
-      makeDoc({ id: 'md-b', title: 'Beta' }),
-      makeDoc({ id: 'md-c', title: 'Gamma' }),
-    ];
-
-    const sequence = resolveWorkspaceContextSequence(['md-c', 'md-a'], docs);
-    expect(sequence.map((d) => d.id)).toEqual(['md-c', 'md-a']);
-  });
-
-  it('reorders sequence items accurately in both forward and backward directions', () => {
-    const initial = ['doc-1', 'doc-2', 'doc-3', 'doc-4'];
-
-    expect(reorderWorkspaceContextIds(initial, 0, 3)).toEqual([
-      'doc-2',
-      'doc-3',
-      'doc-1',
-      'doc-4',
-    ]);
-    expect(reorderWorkspaceContextIds(initial, 3, 1)).toEqual([
-      'doc-1',
-      'doc-4',
-      'doc-2',
-      'doc-3',
-    ]);
-  });
-
-  it('resolves live workspace documents for context, custom, and all modes', () => {
-    const docs: JotDocument[] = [
-      makeDoc({ id: 'md-1', title: 'One', workspaceId: 'ws-dev' }),
-      makeDoc({ id: 'md-2', title: 'Two', workspaceId: 'ws-dev' }),
-      makeDoc({ id: 'canvas-1', title: 'Board.canvas', type: 'mindmap', workspaceId: 'ws-dev' }),
-      makeDoc({ id: 'md-other', title: 'Other', workspaceId: 'ws-other' }),
-      makeDoc({ id: 'md-deleted', title: 'Trash', workspaceId: 'ws-dev', isDeleted: true }),
-    ];
-
-    const contextResolved = resolveLiveWorkspaceDocuments({
-      workspaceId: 'ws-dev',
-      fallbackWorkspaceId: 'ws-dev',
-      allDocuments: docs,
-      contextMode: 'context',
-      workspaceContextDocIds: ['md-2', 'canvas-1', 'md-1', 'md-deleted'],
+  it('publishDocumentForViewer refuses empty context tree and strips tree metadata from non-context docs while keeping file shares', async () => {
+    const futureExpiry = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+    const docZ = makeDoc({ id: 'doc-z', title: 'Zebra First', workspaceId: 'ws-1' });
+    const docA = makeDoc({ id: 'doc-a', title: 'Alpha Second', workspaceId: 'ws-1' });
+    const docTreeOnlyRemoved = makeDoc({
+      id: 'doc-removed',
+      title: 'Removed From Context',
+      workspaceId: 'ws-1',
+      isPublic: true,
+      shareScope: 'tree',
+      treeShareSlug: 'tree-guest-ws-1',
+      treeShareExpiresAt: futureExpiry,
+      treeContextOrder: 0,
     });
-    expect(contextResolved.map((d) => d.id)).toEqual(['md-2', 'md-1']);
-
-    const customResolved = resolveLiveWorkspaceDocuments({
-      workspaceId: 'ws-dev',
-      fallbackWorkspaceId: 'ws-dev',
-      allDocuments: docs,
-      contextMode: 'custom',
-      selectedDocIds: ['canvas-1', 'md-1', 'md-deleted'],
+    const docFileAndRemovedTree = makeDoc({
+      id: 'doc-file-kept',
+      title: 'Has Single File Share',
+      workspaceId: 'ws-1',
+      isPublic: true,
+      shareScope: 'tree',
+      fileShareExpiresAt: futureExpiry,
+      shareExpiresAt: futureExpiry,
+      treeShareSlug: 'tree-guest-ws-1',
+      treeShareExpiresAt: futureExpiry,
+      treeContextOrder: 1,
     });
-    expect(customResolved.map((d) => d.id)).toEqual(['canvas-1', 'md-1']);
 
-    const allResolved = resolveLiveWorkspaceDocuments({
-      workspaceId: 'ws-dev',
-      fallbackWorkspaceId: 'ws-dev',
-      allDocuments: docs,
-      contextMode: 'all',
+    const emptyRes = await publishDocumentForViewer('default-workspace-user', docZ, {
+      scope: 'tree',
+      allDocs: [docZ, docA, docTreeOnlyRemoved, docFileAndRemovedTree],
+      contextDocIds: [],
     });
-    expect(allResolved.map((d) => d.id)).toEqual(['md-1', 'md-2', 'canvas-1']);
+    expect(emptyRes).toBeNull();
+
+    const res = await publishDocumentForViewer('default-workspace-user', docTreeOnlyRemoved, {
+      scope: 'tree',
+      allDocs: [docZ, docA, docTreeOnlyRemoved, docFileAndRemovedTree],
+      contextDocIds: ['doc-z', 'doc-a'],
+    });
+
+    expect(res).not.toBeNull();
+    expect(res!.sharedCount).toBe(2);
+
+    const updatedById = new Map(res!.updatedDocs.map((d) => [d.id, d]));
+    expect(updatedById.get('doc-z')?.treeContextOrder).toBe(0);
+    expect(updatedById.get('doc-a')?.treeContextOrder).toBe(1);
+    expect(isTreeShareActive(updatedById.get('doc-z'))).toBe(true);
+    expect(isTreeShareActive(updatedById.get('doc-a'))).toBe(true);
+
+    // Excluded doc with no file share loses public/tree share status
+    const removedDoc = updatedById.get('doc-removed')!;
+    expect(removedDoc.isPublic).toBe(false);
+    expect(removedDoc.treeShareSlug).toBeUndefined();
+    expect(removedDoc.treeShareExpiresAt).toBeUndefined();
+    expect(removedDoc.treeContextOrder).toBeUndefined();
+    expect(isTreeShareActive(removedDoc)).toBe(false);
+
+    // Excluded doc WITH an active single-file share keeps single-file share only
+    const keptFileDoc = updatedById.get('doc-file-kept')!;
+    expect(keptFileDoc.isPublic).toBe(true);
+    expect(keptFileDoc.shareScope).toBe('file');
+    expect(keptFileDoc.treeShareSlug).toBeUndefined();
+    expect(keptFileDoc.treeShareExpiresAt).toBeUndefined();
+    expect(isTreeShareActive(keptFileDoc)).toBe(false);
+    expect(isFileShareActive(keptFileDoc)).toBe(true);
   });
 });
