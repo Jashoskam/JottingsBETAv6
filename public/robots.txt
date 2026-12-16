@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /admin
+Disallow: /jottinglabs
+Disallow: /workspace
+
+Sitemap: https://jottinglabs.app/sitemap.xml

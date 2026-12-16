@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#f8fafc" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="JottingLabs" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <title>JottingLabs by UNISON | Engineering &amp; Developer Workspace</title>
+    <meta
+      name="description"
+      content="Turn AI responses into editable Markdown vaults, KaTeX derivations, knowledge graphs, and runnable code with JottingLabs by UNISON."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="JottingLabs by UNISON" />
+    <meta property="og:title" content="JottingLabs by UNISON | Engineering &amp; Developer Workspace" />
+    <meta
+      property="og:description"
+      content="Turn AI responses into editable Markdown vaults, KaTeX derivations, knowledge graphs, and runnable code with JottingLabs by UNISON."
+    />
+    <meta property="og:image" content="/og-image.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="JottingLabs geometric knowledge graph and Markdown workspace preview" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="JottingLabs by UNISON | Engineering &amp; Developer Workspace" />
+    <meta
+      name="twitter:description"
+      content="Turn AI responses into editable Markdown vaults, KaTeX derivations, knowledge graphs, and runnable code with JottingLabs by UNISON."
+    />
+    <meta name="twitter:image" content="/og-image.jpg" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "JottingLabs",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Web, macOS, Windows, Linux",
+        "description": "Local-first and cloud-synced engineering workspace combining rich Markdown editing, KaTeX math, knowledge graphs, and sandboxed code execution.",
+        "publisher": {
+          "@type": "Organization",
+          "name": "UNISON Technologies Private Limited",
+          "email": "support@jottinglabs.app",
+          "address": {
+            "@type": "PostalAddress",
+            "streetAddress": "4th Floor, 91 Springboard Hub, Residency Road",
+            "addressLocality": "Bengaluru",
+            "addressRegion": "KA",
+            "postalCode": "560025",
+            "addressCountry": "IN"
+          }
+        },
+        "offers": [
+          {
+            "@type": "Offer",
+            "name": "Free Local Vault",
+            "price": "0",
+            "priceCurrency": "INR"
+          },
+          {
+            "@type": "Offer",
+            "name": "Pro Cloud Workspace (incl. 18% GST)",
+            "price": "799",
+            "priceCurrency": "INR"
+          },
+          {
+            "@type": "Offer",
+            "name": "Team Workspace (incl. 18% GST)",
+            "price": "1599",
+            "priceCurrency": "INR"
+          }
+        ]
+      }
+    </script>
+    <!-- Google Fonts: JetBrains Mono, Plus Jakarta Sans & Patrick Hand -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Patrick+Hand&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <!-- Pre-paint theme sync to prevent flash between Light & Dark mode -->
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('jotting_theme');
+          var theme = saved === 'dark' ? 'dark' : 'light';
+          var root = document.documentElement;
+          root.classList.add(theme);
+          root.classList.remove(theme === 'dark' ? 'light' : 'dark');
+          root.dataset.theme = theme;
+          root.style.colorScheme = theme;
+        } catch (e) {
+          document.documentElement.classList.add('light');
+        }
+      })();
+    </script>
+  </head>
+  <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 font-sans antialiased selection:bg-indigo-500 selection:text-white transition-colors duration-200">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

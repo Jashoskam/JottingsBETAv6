@@ -1,0 +1,80 @@
+# Desktop Release Workflow Template
+# Moved out of .github/workflows/ so AI Studio GitHub pushes succeed without
+# requiring the GitHub App `workflows` permission.
+# To enable automated desktop installer builds in GitHub Actions, copy this file
+# into `.github/workflows/desktop-release.yml` directly on GitHub or after
+# granting the `workflows` permission to the AI Studio GitHub App.
+
+name: Build & Publish Desktop Installers (macOS DMG, Windows EXE, Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: mac
+            artifact-pattern: release-desktop/*.dmg
+          - os: windows-latest
+            platform: win
+            artifact-pattern: release-desktop/*.exe
+          - os: ubuntu-latest
+            platform: linux
+            artifact-pattern: |
+              release-desktop/*.AppImage
+              release-desktop/*.deb
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Electron packager
+        run: npm install --no-save electron electron-builder
+
+      - name: Build web bundle
+        run: npm run build
+
+      - name: Package ${{ matrix.platform }} desktop installer
+        env:
+          # Optional Apple Developer ID & Notarization secrets for zero-Gatekeeper macOS DMG
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: npx electron-builder --config electron-builder.yml --${{ matrix.platform }} --publish never
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jottinglabs-${{ matrix.platform }}-installer
+          path: ${{ matrix.artifact-pattern }}
+
+      - name: Publish directly to GitHub Release (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.artifact-pattern }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

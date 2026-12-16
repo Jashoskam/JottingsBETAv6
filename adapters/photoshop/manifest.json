@@ -1,0 +1,26 @@
+{
+  "id": "com.jottinglabs.photoshop.uxp",
+  "name": "JottingLabs Photoshop Bridge",
+  "version": "2.0.0",
+  "main": "index.js",
+  "manifestVersion": 5,
+  "host": [
+    {
+      "app": "PS",
+      "minVersion": "24.0.0"
+    }
+  ],
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "jottinglabsPanel",
+      "label": { "default": "JottingLabs Bridge" }
+    }
+  ],
+  "requiredPermissions": {
+    "network": {
+      "domains": ["http://127.0.0.1:43118"]
+    },
+    "localFileSystem": "request"
+  }
+}

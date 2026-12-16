@@ -1,0 +1,10 @@
+{
+  "name": "Jottings BETA v4",
+  "description": "A single-page workspace for engineering students and developers combining rich-text document editing, live interactive tools, and multi-language code execution.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

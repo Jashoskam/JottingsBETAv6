@@ -1,0 +1,13 @@
+{
+  "name": "JottingLabs Studio Bridge",
+  "id": "com.jottinglabs.figma-adapter",
+  "api": "1.0.0",
+  "main": "code.ts",
+  "capabilities": [],
+  "enableProposedApi": false,
+  "editorType": ["figma"],
+  "networkAccess": {
+    "allowedDomains": ["http://127.0.0.1:43118", "http://localhost:3000"],
+    "reasoning": "Communicate with paired JottingLabs Local Bridge on loopback."
+  }
+}

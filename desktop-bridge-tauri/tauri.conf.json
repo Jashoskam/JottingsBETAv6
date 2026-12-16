@@ -1,0 +1,21 @@
+{
+  "productName": "JottingLabs Bridge",
+  "version": "2.0.0",
+  "identifier": "com.jottinglabs.bridge",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "JottingLabs Local Bridge",
+        "width": 460,
+        "height": 580,
+        "resizable": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:43118 http://localhost:3000"
+    }
+  }
+}

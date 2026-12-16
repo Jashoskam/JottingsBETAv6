@@ -1,0 +1,12 @@
+node_modules
+dist
+build
+coverage
+.git
+.aistudio
+tmp
+*.log
+.env
+.env.*
+!.env.example
+.jottinglabs-*
