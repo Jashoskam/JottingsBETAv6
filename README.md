@@ -4,7 +4,7 @@ A fast, block-based engineering notebook & markdown workspace with KaTeX math, l
 
 ## Prerequisites
 
-- **Node.js** `>= 20` (includes `npm`)
+- **Node.js** `>= 22` (includes `npm`; matches `package.json` and `Dockerfile`)
 - Optional for local code-block execution:
   - `python3` (for Python blocks)
   - `gcc` / `g++` (for C / C++ blocks)
@@ -23,7 +23,7 @@ Copy `.env.example` to `.env`:
 cp .env.example .env
 ```
 
-(`VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are pre-configured in `.env.example`. Add `GEMINI_API_KEY` in `.env` if you want AI generation features enabled.)
+(`VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` / `VITE_SUPABASE_ANON_KEY` connect Supabase; add `GEMINI_API_KEY` for AI features and optional `VITE_GA_MEASUREMENT_ID` for consent-gated GA4 analytics.)
 
 ## 3. Apply Non-Destructive Supabase SQL Migration
 
@@ -34,6 +34,7 @@ Open your **Supabase Dashboard -> SQL Editor** and run the contents of `supabase
   - `notepads`, `properties`, `is_public`, `share_slug`, and `updated_by` columns on `jottings`
   - Persistent `workspace_files` table + `jotting-files` Storage bucket
   - `supabase_realtime` publication for low-lag real-time document, file, and viewer sync
+  - Database-level plan/quota entitlement protection triggers
 
 ## 4. Run the Application
 
@@ -64,7 +65,7 @@ Opening that URL renders only the document in clean **Reading Mode** (no sidebar
 
 ## Deploying to Render (Docker + Full Integration)
 
-The included `Dockerfile` (using `node:20-bookworm-slim` with GCC/G++/Python 3 pre-installed) and `render.yaml` Blueprint deploy directly on Render:
+The included `Dockerfile` (using `node:22-bookworm-slim` with GCC/G++/Python 3 pre-installed) and `render.yaml` Blueprint deploy directly on Render:
 
 1. **Supabase Setup (Run Once, Non-Destructive)**:
    - Open your **Supabase SQL Editor** and execute `supabase_schema.sql`.
@@ -73,12 +74,32 @@ The included `Dockerfile` (using `node:20-bookworm-slim` with GCC/G++/Python 3 p
    - Connect your Git repository on Render (**New -> Web Service** or **New -> Blueprint** using `render.yaml`).
    - Runtime: **Docker** (`Dockerfile` at repo root).
    - Health Check Path: `/api/health`.
-   - Add Environment Variables in Render:
-     - `NODE_ENV` = `production`
-     - `VITE_SUPABASE_URL` = your Supabase Project URL
-     - `VITE_SUPABASE_ANON_KEY` = your Supabase Anon/Publishable Key
-     - `GEMINI_API_KEY` = your Gemini API Key *(optional, enables AI Copilot & generators)*
-     - `APP_URL` = `https://<your-service>.onrender.com`
+   - Add Environment Variables in Render (`NODE_ENV=production`, `APP_URL`, `ALLOWED_ORIGINS`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `GEMINI_API_KEY`, optional `VITE_GA_MEASUREMENT_ID`, plus admin/embed secrets documented in `render.yaml`).
+
+---
+
+## How Far JottingLabs Has Come (Project Evolution & Logs)
+
+What began as a single-page Markdown + KaTeX engineering notepad has grown into a full-stack, security-hardened SaaS workspace, agentic creative studio, and desktop companion ecosystem operated by **UNISON Technologies Private Limited**:
+
+1. **Core Engineering Notebook (v1.0)**: Rich block-based Markdown editor (`140` modular React components), KaTeX typesetting & solver, Mermaid/Markmap diagrams, knowledge graphs, CAD 3D & circuit blocks, flashcards, and PDF/DOCX exports.
+2. **OS-Isolated Multi-Language Code Runner**: Server-backed GCC, G++, Python 3, Rust, Verilog, and SQL execution with interactive STDIN, compiler diagnostics, and Linux kernel sandboxing (`unshare --net`, `prlimit`, `setpriv`).
+3. **Local-First Ownership & Real-Time Collaboration (v1.5)**: Bidirectional Local Folder Vaults (plain `.md` + YAML frontmatter), offline mutation queue, Yjs CRDT synchronization, version history, and `?view=` sharing links.
+4. **SaaS Multi-Tenancy, Embeds & Headless CMS**: Supabase PostgreSQL + Row-Level Security, database entitlement triggers, Canvas Embed SDK + webhooks, Headless CMS REST/SSE APIs, Electron packaging, and PWA installability.
+5. **JottingLabs Agentic Studio & Local Bridge (v2.0)**: Infinite zoomable canvas, dependency-aware DAG AI agent orchestrator, multi-provider AI layer (Gemini Interactions API, Codex/Claude CLIs, Ollama, LM Studio), Local Bridge (`bridge/` & Tauri Rust companion), and native adapters for Blender, Figma, Photoshop, Illustrator, After Effects, Premiere Pro, and DaVinci Resolve.
+6. **Production Launch, Compliance & SEO Readiness (v2.1 — 2026-12-16)**:
+   - Dedicated public routes: `/privacy`, `/terms`, `/cookies`, `/gdpr`, `/dpa`, `/contact`, `/thank-you`, `/login`, `/signup`, and custom `/404`.
+   - Explicit opt-in cookie banner (**Yes, Accept All** / **No, Reject Optional** / **Settings**) with analytics gated until explicit consent.
+   - Tax-inclusive pricing (`incl. 18% GST / regional VAT`), 14-day cancellation rights, verified Bengaluru corporate registration details, per-page SEO meta tags, Open Graph share card, `robots.txt`, and `sitemap.xml`.
+   - Verified with **25 test suites (139 passing tests)**, full TypeScript checks (`tsc --noEmit`), and clean Render production builds (`dist/` + `dist/server.cjs`).
+
+### Project Documentation & Log Index
+- **[CHANGELOG.md](./CHANGELOG.md)** — Version-by-version release notes (`v1.0.0` to `v2.1.0`).
+- **[PROGRESS_LOG.md](./PROGRESS_LOG.md)** — Append-only chronological journey of milestones built.
+- **[DOCUMENTATION.md](./DOCUMENTATION.md)** — Full-stack technical architecture, APIs, adapters, and launch architecture.
+- **[CAPABILITY_MATRIX.md](./CAPABILITY_MATRIX.md)** — Honest provider & application adapter verification matrix.
+- **[CODE_RUNNER_SETUP.md](./CODE_RUNNER_SETUP.md)** — Compiler environment, STDIN, timeout, and diagnostic setup guide.
+- **[walkthrough.md](./walkthrough.md)** — Deep-dive security hardening & launch verification walkthrough.
 
 ---
 

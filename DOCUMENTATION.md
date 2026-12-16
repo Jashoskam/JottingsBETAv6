@@ -80,3 +80,46 @@ npm run lint
 npm test
 npm run build
 ```
+
+---
+
+## 7. Core Engineering Workspace & Sync Architecture
+
+Alongside the `JottingLabsStudio` infinite canvas, the primary Jotting Workspace spans `src/App.tsx`, `140` component modules, and `43` utility modules:
+
+- **Block & Markdown Editor**: `CenterPanel.tsx`, `ControlledContentEditable.tsx`, `DocumentMenuBar.tsx`, `DocumentTabBar.tsx`, `SlashAutocompleteMenu.tsx`, `WikilinkAutocompleteMenu.tsx`, `FloatingFormattingToolbar.tsx`, and `SelectionFloatingToolbar.tsx`.
+- **STEM & Interactive Tools**: KaTeX math rendering & solver (`KatexRenderer.tsx`, `latexRepair.ts`, `latexSolver.ts`), Mermaid/Markmap/interactive mind maps, knowledge graph (`FullPageGraphView.tsx`), CAD 3D & circuit simulation blocks, flashcards, and collapsible document-pinned notepads (`WorkspaceNotepadLayer.tsx`).
+- **Local-First Folder Vault & Offline Sync**: Bidirectional File System Access sync (`src/utils/localFolderVault.ts`) exporting clean `.md` + YAML frontmatter files, combined with IndexedDB recovery, offline queue (`offlineStorage.ts`), Yjs CRDTs (`yjsCollabEngine.ts`), and snapshot version history (`VersionHistoryModal.tsx`).
+- **Native Code Execution Sandbox**: `POST /api/code/execute` and REPL WebSockets orchestrated by `src/server/processSandbox.ts` using Linux `unshare --net`, `prlimit`, and `setpriv --reuid=65534 --regid=65534`.
+- **Desktop & PWA Targets**: Installable Progressive Web App (`vite.config.ts` `VitePWA`) and Electron desktop wrapper (`electron/main.cjs`, `electron-builder.yml`).
+
+---
+
+## 8. Multi-Tenant SaaS, Admin Console, Embed SDK & Headless CMS
+
+- **Supabase PostgreSQL + RLS (`supabase_schema.sql`, `src/lib/supabase.ts`)**: Row-Level Security across profiles, workspaces, documents, files, comments, and `user_app_state`, protected by server-only entitlement triggers (`trg_protect_profile_entitlements`).
+- **Admin Operations Console (`src/components/admin/`, `src/server/adminRoutes.ts`)**: Role-verified admin portal with `scrypt` step-up PIN verification, live diagnostics (`runSystemDiagnostics`), launch-readiness inspection, and runtime feature toggles.
+- **Canvas Embed SDK & Headless CMS (`src/server/canvasApiRoutes.ts`, `src/server/cmsRoutes.ts`)**: Embeddable widgets (`EmbedCanvasHost.tsx`), webhook delivery engine (`canvasWebhookEngine.ts`), and versioned headless CMS endpoints.
+
+---
+
+## 9. Public Compliance, Accessibility, SEO & Render Launch Architecture
+
+- **Clean Public & Compliance Routes (`src/App.tsx`, `src/components/PublicLegalPage.tsx`, `PublicContactPage.tsx`, `ThankYouPage.tsx`, `NotFoundPage.tsx`)**:
+  - Legal & Governance: `/privacy`, `/terms`, `/cookies`, `/gdpr`, `/dpa`
+  - Inquiries & Flows: `/contact` (`POST /api/public/contact`), `/thank-you`, `/login`, `/signup`, and catch-all custom `/404`
+- **Consent-Gated Analytics (`src/lib/analytics.ts`, `src/components/CookieConsentBanner.tsx`)**:
+  - Cookie banner exposes explicit **"Yes, Accept All"**, **"No, Reject Optional"**, and **"Settings"** controls (including reduced motion).
+  - Analytics and optional GA4 (`VITE_GA_MEASUREMENT_ID`) remain strictly disabled until `diagnostics === true` is saved in `unison_site_settings_v1`.
+- **Corporate Identity & Billing Clarity (`src/lib/companyInfo.ts`)**:
+  - Displays `UNISON Technologies Private Limited` registration numbers (CIN `U72900KA2024PTC189421`, GSTIN `29AABCU9421L1Z8`), Bengaluru registered address, support/privacy contacts, VAT/GST-inclusive pricing, and 14-day cancellation rights across landing pricing, dashboard billing, and plan dialogs.
+- **SEO & Render Serving (`src/utils/seoManager.ts`, `server.ts`, `public/`)**:
+  - Dynamic per-route `<title>`, meta descriptions, canonical URLs, Open Graph (`/og-image.jpg`), and Twitter tags.
+  - Static and dynamic `robots.txt` + `sitemap.xml`, PWA assets, `/api/health`, and `node dist/server.cjs` production container execution via `Dockerfile` and `render.yaml`.
+
+---
+
+## 10. How Far JottingLabs Has Come (Summary)
+
+From an initial browser-based Markdown + KaTeX engineering notebook, the project has evolved through seven major engineering stages—adding native sandboxed compilers, local-first plain `.md` vaults, Yjs + Supabase SaaS sync, Embed/CMS APIs, an Agentic Infinite Canvas Studio with native desktop adapters, full-stack kernel/database/auth security hardening, and production legal/accessibility/SEO compliance verified across **25 test suites (139 tests)**. Full milestone history is recorded in [`CHANGELOG.md`](./CHANGELOG.md) and [`PROGRESS_LOG.md`](./PROGRESS_LOG.md).
+
