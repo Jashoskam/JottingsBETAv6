@@ -38,6 +38,7 @@ import {
   LiveWorkspaceFull,
   PublicProfileBundle,
 } from '../lib/profileLiveApi';
+import { LIVE_PUBLISHING_ENABLED } from '../utils/featureFlags';
 
 export type PublicViewerRoute =
   | { kind: 'profile'; handle: string }
@@ -479,7 +480,7 @@ export const LivePublicViewer: React.FC<LivePublicViewerProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {route.kind !== 'explore' && (
+          {LIVE_PUBLISHING_ENABLED && route.kind !== 'explore' && (
             <button
               type="button"
               onClick={() => onNavigate('?explore=live')}
@@ -554,13 +555,15 @@ export const LivePublicViewer: React.FC<LivePublicViewerProps> = ({
             </p>
           </div>
           <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => onNavigate('?explore=live')}
-              className="px-4 py-2 rounded-xl border border-slate-300 dark:border-white/[0.12] text-xs font-semibold text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
-            >
-              Browse Live Workspaces
-            </button>
+            {LIVE_PUBLISHING_ENABLED && (
+              <button
+                type="button"
+                onClick={() => onNavigate('?explore=live')}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-white/[0.12] text-xs font-semibold text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
+              >
+                Browse Live Workspaces
+              </button>
+            )}
             <button
               type="button"
               onClick={onReturnHome}
@@ -621,9 +624,18 @@ export const LivePublicViewer: React.FC<LivePublicViewerProps> = ({
               </div>
 
               <div>
-                <h1 className="text-sm font-bold text-slate-900 dark:text-white">
-                  {liveWorkspace.title}
-                </h1>
+                <div className="flex items-center justify-between gap-2">
+                  <h1 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                    {liveWorkspace.title}
+                  </h1>
+                  <span className="shrink-0 inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25">
+                    {liveWorkspace.contextMode === 'context'
+                      ? 'Workspace Context'
+                      : liveWorkspace.contextMode === 'custom'
+                      ? 'Custom Selection'
+                      : 'Full Workspace'}
+                  </span>
+                </div>
                 {liveWorkspace.description && (
                   <p className="text-xs text-slate-500 dark:text-neutral-400 mt-1 leading-relaxed">
                     {liveWorkspace.description}

@@ -1,5 +1,6 @@
 import { getSupabaseAccessToken } from './supabase';
 import type { JotDocument, Workspace } from '../types';
+import { isMarkdownJottingDoc } from '../utils/wikilinkParser';
 
 export interface UserProfileRecord {
   userId?: string;
@@ -17,6 +18,8 @@ export interface UserProfileRecord {
   updatedAt: string;
 }
 
+export type LiveWorkspaceContextMode = 'context' | 'all' | 'custom';
+
 export interface LiveWorkspaceSummary {
   slug: string;
   workspaceId: string;
@@ -27,6 +30,8 @@ export interface LiveWorkspaceSummary {
   title: string;
   description: string;
   themeAccent: string;
+  contextMode?: LiveWorkspaceContextMode;
+  selectedDocIds?: string[];
   docCount: number;
   docTitles: string[];
   views: number;
@@ -90,6 +95,8 @@ export interface LiveWorkspaceFull {
   title: string;
   description: string;
   themeAccent: string;
+  contextMode?: LiveWorkspaceContextMode;
+  selectedDocIds?: string[];
   documents: LiveDocumentSnapshot[];
   docCount: number;
   views: number;
@@ -243,12 +250,64 @@ export async function checkHandleAvailableApi(handle: string): Promise<{
   }
 }
 
+export function resolveLiveWorkspaceDocuments(params: {
+  workspaceId: string;
+  fallbackWorkspaceId?: string;
+  allDocuments: JotDocument[];
+  contextMode: LiveWorkspaceContextMode;
+  workspaceContextDocIds?: string[];
+  selectedDocIds?: string[];
+}): JotDocument[] {
+  const activeDocs = (params.allDocuments || []).filter((d) => !d.isDeleted);
+  if (params.contextMode === 'context') {
+    const docById = new Map<string, JotDocument>();
+    for (const d of activeDocs) {
+      if (isMarkdownJottingDoc(d)) {
+        docById.set(d.id, d);
+      }
+    }
+    const seen = new Set<string>();
+    const ordered: JotDocument[] = [];
+    for (const id of params.workspaceContextDocIds || []) {
+      if (seen.has(id)) continue;
+      const match = docById.get(id);
+      if (match) {
+        seen.add(id);
+        ordered.push(match);
+      }
+    }
+    return ordered;
+  }
+  if (params.contextMode === 'custom') {
+    const docById = new Map<string, JotDocument>();
+    for (const d of activeDocs) {
+      docById.set(d.id, d);
+    }
+    const seen = new Set<string>();
+    const ordered: JotDocument[] = [];
+    for (const id of params.selectedDocIds || []) {
+      if (seen.has(id)) continue;
+      const match = docById.get(id);
+      if (match) {
+        seen.add(id);
+        ordered.push(match);
+      }
+    }
+    return ordered;
+  }
+  return activeDocs.filter(
+    (d) => (d.workspaceId || params.fallbackWorkspaceId) === params.workspaceId
+  );
+}
+
 export async function publishWorkspaceLiveApi(params: {
   workspace: Workspace;
   documents: JotDocument[];
   description?: string;
   requestedSlug?: string;
   themeAccent?: string;
+  contextMode?: LiveWorkspaceContextMode;
+  selectedDocIds?: string[];
 }): Promise<{ liveWorkspace?: LiveWorkspaceFull; error?: string; code?: string }> {
   try {
     const headers = await getAuthHeaders();
@@ -262,6 +321,8 @@ export async function publishWorkspaceLiveApi(params: {
         description: params.description ?? params.workspace.description ?? '',
         requestedSlug: params.requestedSlug,
         themeAccent: params.themeAccent,
+        contextMode: params.contextMode || 'all',
+        selectedDocIds: Array.isArray(params.selectedDocIds) ? params.selectedDocIds : undefined,
         documents: activeDocs.map((d) => ({
           id: d.id,
           title: d.title,
@@ -269,7 +330,11 @@ export async function publishWorkspaceLiveApi(params: {
           folderPath: (d as any).folderPath || '',
           updatedAt: d.updatedAt,
           createdAt: d.createdAt,
-          blocks: d.blocks || [],
+          blocks: (d.blocks || []).map((b: any) => ({
+            ...b,
+            level: b.level ?? b.headingLevel,
+            imageCaption: b.imageCaption ?? b.caption,
+          })),
         })),
       }),
     });

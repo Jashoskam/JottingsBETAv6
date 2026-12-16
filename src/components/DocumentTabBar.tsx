@@ -1189,31 +1189,33 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                       </div>
                     </div>
                   ) : (
-                  <div className="bg-white dark:bg-[#161720] border border-slate-200 dark:border-neutral-700 rounded-xl p-3.5 shadow-2xl w-[380px] max-w-[calc(100vw-24px)] text-xs space-y-3 text-slate-900 dark:text-white">
+                  <div className="bg-white dark:bg-[#11131b] border border-slate-200 dark:border-white/[0.12] rounded-xl p-3.5 shadow-2xl w-[390px] max-w-[calc(100vw-24px)] text-xs space-y-3 text-slate-900 dark:text-slate-100">
                     {/* Header + Sub-tabs: This File vs All Shared Links */}
-                    <div className="space-y-2 pb-2 border-b border-slate-200 dark:border-neutral-800">
+                    <div className="space-y-2 pb-2.5 border-b border-slate-200 dark:border-white/[0.08]">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
-                          <BookOpen className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <div className="w-7 h-7 rounded-lg bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 flex items-center justify-center shrink-0">
+                            <BookOpen className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                          </div>
                           <div className="min-w-0">
-                            <div className="font-semibold text-slate-900 dark:text-white text-[11px] truncate">
+                            <div className="font-semibold text-slate-900 dark:text-white text-[11.5px] truncate">
                               Share for Reading
                             </div>
-                            <div className="text-[10px] text-slate-500 dark:text-neutral-400">
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
                               Active for 7 days per share · permanent links assigned per file &amp; tree
                             </div>
                           </div>
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-1 bg-slate-100 dark:bg-black/50 p-1 rounded-lg border border-slate-200 dark:border-neutral-800">
+                      <div className="grid grid-cols-2 gap-1 bg-slate-100 dark:bg-[#090a10] p-1 rounded-lg border border-slate-200 dark:border-white/[0.08]">
                         <button
                           type="button"
                           onClick={() => setSharePopoverTab('current')}
                           className={`py-1 px-2 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
                             sharePopoverTab === 'current'
-                              ? 'bg-white dark:bg-neutral-800 text-slate-900 dark:text-white shadow-xs'
-                              : 'text-slate-600 dark:text-neutral-400 hover:text-slate-900 dark:hover:text-neutral-200'
+                              ? 'bg-white dark:bg-[#1a1d2a] text-slate-900 dark:text-white shadow-xs border border-slate-200/80 dark:border-white/[0.08]'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 border border-transparent'
                           }`}
                         >
                           This File
@@ -1223,16 +1225,16 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                           onClick={() => setSharePopoverTab('all')}
                           className={`py-1 px-2 rounded-md text-[11px] font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
                             sharePopoverTab === 'all'
-                              ? 'bg-white dark:bg-neutral-800 text-slate-900 dark:text-white shadow-xs'
-                              : 'text-slate-600 dark:text-neutral-400 hover:text-slate-900 dark:hover:text-neutral-200'
+                              ? 'bg-white dark:bg-[#1a1d2a] text-slate-900 dark:text-white shadow-xs border border-slate-200/80 dark:border-white/[0.08]'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 border border-transparent'
                           }`}
                         >
                           <span>All Shared Links</span>
                           <span
                             className={`text-[10px] font-mono px-1.5 py-0.2 rounded ${
                               totalActiveSharedCount > 0
-                                ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-slate-200 dark:bg-neutral-900 text-slate-600 dark:text-neutral-400'
+                                ? 'bg-emerald-500/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-slate-200 dark:bg-white/[0.08] text-slate-600 dark:text-slate-300'
                             }`}
                           >
                             {totalListedSharedCount}
@@ -1243,17 +1245,17 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
 
                     {sharePopoverTab === 'current' ? (
                       !activeDoc ? (
-                        <div className="p-4 rounded-xl bg-black/40 border border-neutral-800 text-center space-y-2">
-                          <FileText className="w-5 h-5 text-neutral-500 mx-auto" />
-                          <div className="text-[11px] font-semibold text-neutral-200">
+                        <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#171a24] border border-slate-200 dark:border-white/[0.09] text-center space-y-2">
+                          <FileText className="w-5 h-5 text-slate-400 dark:text-slate-400 mx-auto" />
+                          <div className="text-[11px] font-semibold text-slate-900 dark:text-slate-100">
                             No jotting currently open
                           </div>
-                          <p className="text-[10px] text-neutral-400 leading-relaxed">
+                          <p className="text-[10px] text-slate-600 dark:text-slate-400 leading-relaxed">
                             Click a jotting from the sidebar to share that file or its entire file tree, or check{' '}
                             <button
                               type="button"
                               onClick={() => setSharePopoverTab('all')}
-                              className="text-indigo-400 hover:underline cursor-pointer"
+                              className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium"
                             >
                               All Shared Links
                             </button>.
@@ -1263,29 +1265,31 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                       <div className="space-y-2.5">
                         {/* Card 1: Just This File (Assigned Permanent File Link) */}
                         <div
-                          className={`p-2.5 rounded-xl border space-y-2 transition-all ${
+                          className={`p-3 rounded-xl border space-y-2.5 transition-all ${
                             isCurrentFileActive
-                              ? 'bg-emerald-950/35 border-emerald-500/60'
-                              : 'bg-black/45 border-neutral-800'
+                              ? 'bg-emerald-50/90 dark:bg-emerald-950/35 border-emerald-300 dark:border-emerald-500/50'
+                              : 'bg-slate-50 dark:bg-[#171a24] border-slate-200 dark:border-white/[0.09]'
                           }`}
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex items-start gap-2 min-w-0">
-                              <FileText className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                              <FileText className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
                               <div className="min-w-0">
-                                <div className="font-semibold text-[11px] text-white">Just This File</div>
-                                <p className="text-[10px] text-neutral-400 leading-snug">
+                                <div className="font-semibold text-[11.5px] text-slate-900 dark:text-white">
+                                  Just This File
+                                </div>
+                                <p className="text-[10.5px] text-slate-600 dark:text-slate-300 leading-snug mt-0.5">
                                   Permanent link assigned to this file only (links &amp; tree stay private).
                                 </p>
                               </div>
                             </div>
                             <span
-                              className={`text-[9px] font-mono px-1.5 py-0.5 rounded border shrink-0 whitespace-nowrap ${
+                              className={`text-[9.5px] font-mono px-1.5 py-0.5 rounded-md border shrink-0 whitespace-nowrap ${
                                 isCurrentFileActive
-                                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                  ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border-emerald-300 dark:border-emerald-500/40'
                                   : activeDocFileExpiry && !isShareTimestampActive(activeDocFileExpiry)
-                                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                                  : 'bg-neutral-900 text-neutral-400 border-neutral-700'
+                                  ? 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-500/40'
+                                  : 'bg-white dark:bg-[#0d0f17] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/[0.12]'
                               }`}
                             >
                               {isCurrentFileActive
@@ -1303,7 +1307,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                 readOnly
                                 value={activeDocFileUrl}
                                 onClick={(e) => (e.target as HTMLInputElement).select()}
-                                className="flex-1 min-w-0 bg-black/80 border border-neutral-800 rounded-lg px-2 py-1 text-[10px] text-neutral-300 font-mono focus:outline-none focus:border-sky-500"
+                                className="flex-1 min-w-0 bg-white dark:bg-[#080a10] border border-slate-300 dark:border-white/[0.12] rounded-lg px-2.5 py-1.5 text-[10.5px] text-slate-800 dark:text-slate-100 font-mono focus:outline-none focus:border-sky-500 dark:focus:border-sky-400"
                                 title="Permanent single-file link for this jotting"
                               />
                               <button
@@ -1316,7 +1320,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                     void handleCopyShareUrl('current-file', activeDocFileUrl);
                                   }
                                 }}
-                                className="px-2 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-[10px] font-semibold flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60"
+                                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#222636] hover:bg-slate-100 dark:hover:bg-[#2c3145] border border-slate-200 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[10.5px] font-semibold flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60 shadow-xs transition-colors"
                                 title={
                                   isCurrentFileActive
                                     ? 'Copy permanent single-file link'
@@ -1324,7 +1328,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                 }
                               >
                                 {copiedLinkKey === 'current-file' ? (
-                                  <Check className="w-3 h-3 text-emerald-400" />
+                                  <Check className="w-3 h-3 text-emerald-500 dark:text-emerald-400" />
                                 ) : (
                                   <Copy className="w-3 h-3" />
                                 )}
@@ -1344,18 +1348,18 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                               type="button"
                               disabled={shareState.busy}
                               onClick={() => handlePublishWithScope('file')}
-                              className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                              className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[10.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-xs transition-colors"
                             >
                               <RefreshCw className="w-3 h-3" />
                               <span>{isCurrentFileActive ? 'Renew 7 Days' : 'Activate Link (7d)'}</span>
                             </button>
 
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-1.5">
                               {isCurrentFileActive && onUnpublishShareLink && (
                                 <button
                                   type="button"
                                   onClick={() => onUnpublishShareLink('file')}
-                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-neutral-900 hover:bg-rose-950/60 border border-neutral-700 hover:border-rose-700 text-neutral-300 hover:text-rose-200 text-[10px] font-medium cursor-pointer"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-[#10121b] hover:bg-rose-50 dark:hover:bg-rose-950/60 border border-slate-200 dark:border-white/[0.12] hover:border-rose-300 dark:hover:border-rose-500/50 text-slate-700 dark:text-slate-200 hover:text-rose-700 dark:hover:text-rose-200 text-[10.5px] font-medium cursor-pointer transition-colors"
                                   title="Unshare single-file link (keeps permanent URL)"
                                 >
                                   <Lock className="w-3 h-3" />
@@ -1367,7 +1371,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                   href={activeDocFileUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-semibold transition-colors"
                                 >
                                   <span>Open</span>
                                   <ExternalLink className="w-3 h-3" />
@@ -1379,31 +1383,31 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
 
                         {/* Card 2: Entire File Tree & Backlinks (Exact Same Permanent Link for All Files in Tree) */}
                         <div
-                          className={`p-2.5 rounded-xl border space-y-2 transition-all ${
+                          className={`p-3 rounded-xl border space-y-2.5 transition-all ${
                             isCurrentTreeActive
-                              ? 'bg-indigo-950/40 border-indigo-500/60'
-                              : 'bg-black/45 border-neutral-800'
+                              ? 'bg-indigo-50/90 dark:bg-indigo-950/35 border-indigo-300 dark:border-indigo-500/50'
+                              : 'bg-slate-50 dark:bg-[#171a24] border-slate-200 dark:border-white/[0.09]'
                           }`}
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex items-start gap-2 min-w-0">
-                              <GitFork className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
+                              <GitFork className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
                               <div className="min-w-0">
-                                <div className="font-semibold text-[11px] text-white">
+                                <div className="font-semibold text-[11.5px] text-slate-900 dark:text-white">
                                   Entire File Tree &amp; Backlinks
                                 </div>
-                                <p className="text-[10px] text-neutral-400 leading-snug">
+                                <p className="text-[10.5px] text-slate-600 dark:text-slate-300 leading-snug mt-0.5">
                                   Every file in this tree uses this same permanent link + left sidebar graph view.
                                 </p>
                               </div>
                             </div>
                             <span
-                              className={`text-[9px] font-mono px-1.5 py-0.5 rounded border shrink-0 whitespace-nowrap ${
+                              className={`text-[9.5px] font-mono px-1.5 py-0.5 rounded-md border shrink-0 whitespace-nowrap ${
                                 isCurrentTreeActive
-                                  ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
+                                  ? 'bg-indigo-100 dark:bg-indigo-500/20 text-indigo-800 dark:text-indigo-200 border-indigo-300 dark:border-indigo-500/40'
                                   : activeDocTreeExpiry && !isShareTimestampActive(activeDocTreeExpiry)
-                                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                                  : 'bg-neutral-900 text-neutral-400 border-neutral-700'
+                                  ? 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-500/40'
+                                  : 'bg-white dark:bg-[#0d0f17] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/[0.12]'
                               }`}
                             >
                               {isCurrentTreeActive
@@ -1421,7 +1425,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                 readOnly
                                 value={activeDocTreeUrl}
                                 onClick={(e) => (e.target as HTMLInputElement).select()}
-                                className="flex-1 min-w-0 bg-black/80 border border-neutral-800 rounded-lg px-2 py-1 text-[10px] text-neutral-300 font-mono focus:outline-none focus:border-indigo-500"
+                                className="flex-1 min-w-0 bg-white dark:bg-[#080a10] border border-slate-300 dark:border-white/[0.12] rounded-lg px-2.5 py-1.5 text-[10.5px] text-slate-800 dark:text-slate-100 font-mono focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400"
                                 title="Permanent file-tree link shared identically across every file in this tree"
                               />
                               <button
@@ -1434,7 +1438,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                     void handleCopyShareUrl('current-tree', activeDocTreeUrl);
                                   }
                                 }}
-                                className="px-2 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-[10px] font-semibold flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60"
+                                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#222636] hover:bg-slate-100 dark:hover:bg-[#2c3145] border border-slate-200 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[10.5px] font-semibold flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60 shadow-xs transition-colors"
                                 title={
                                   isCurrentTreeActive
                                     ? 'Copy permanent file-tree link'
@@ -1442,7 +1446,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                 }
                               >
                                 {copiedLinkKey === 'current-tree' ? (
-                                  <Check className="w-3 h-3 text-emerald-400" />
+                                  <Check className="w-3 h-3 text-emerald-500 dark:text-emerald-400" />
                                 ) : (
                                   <Copy className="w-3 h-3" />
                                 )}
@@ -1462,18 +1466,18 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                               type="button"
                               disabled={shareState.busy}
                               onClick={() => handlePublishWithScope('tree')}
-                              className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                              className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-xs transition-colors"
                             >
                               <RefreshCw className="w-3 h-3" />
                               <span>{isCurrentTreeActive ? 'Renew Tree (7d)' : 'Share Tree (7d)'}</span>
                             </button>
 
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-1.5">
                               {isCurrentTreeActive && onUnpublishShareLink && (
                                 <button
                                   type="button"
                                   onClick={() => onUnpublishShareLink('tree')}
-                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-neutral-900 hover:bg-rose-950/60 border border-neutral-700 hover:border-rose-700 text-neutral-300 hover:text-rose-200 text-[10px] font-medium cursor-pointer"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-[#10121b] hover:bg-rose-50 dark:hover:bg-rose-950/60 border border-slate-200 dark:border-white/[0.12] hover:border-rose-300 dark:hover:border-rose-500/50 text-slate-700 dark:text-slate-200 hover:text-rose-700 dark:hover:text-rose-200 text-[10.5px] font-medium cursor-pointer transition-colors"
                                   title="Unshare entire file tree (keeps permanent tree URL)"
                                 >
                                   <Lock className="w-3 h-3" />
@@ -1485,7 +1489,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                   href={activeDocTreeUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-semibold transition-colors"
                                 >
                                   <span>Open</span>
                                   <ExternalLink className="w-3 h-3" />
@@ -1496,7 +1500,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                         </div>
 
                         {shareState.busy && (
-                          <div className="py-1 text-center text-[11px] text-neutral-400">
+                          <div className="py-1 text-center text-[11px] text-slate-600 dark:text-slate-300">
                             {shareState.shareScope === 'tree'
                               ? 'Publishing file tree, links & backlinks...'
                               : 'Activating permanent file link for 7 days...'}
@@ -1508,17 +1512,17 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                       /* All Shared Links Tab */
                       <div className="space-y-2.5 max-h-[340px] overflow-y-auto custom-scrollbar pr-0.5">
                         {totalListedSharedCount === 0 ? (
-                          <div className="p-4 rounded-xl bg-black/40 border border-neutral-800 text-center space-y-1.5">
-                            <Clock className="w-5 h-5 text-neutral-500 mx-auto" />
-                            <div className="text-[11px] font-semibold text-neutral-200">
+                          <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#171a24] border border-slate-200 dark:border-white/[0.09] text-center space-y-1.5">
+                            <Clock className="w-5 h-5 text-slate-400 dark:text-slate-400 mx-auto" />
+                            <div className="text-[11px] font-semibold text-slate-900 dark:text-slate-100">
                               No shared links yet
                             </div>
-                            <p className="text-[10px] text-neutral-400 leading-relaxed">
+                            <p className="text-[10px] text-slate-600 dark:text-slate-400 leading-relaxed">
                               Activate a single-file or entire file-tree link in the{' '}
                               <button
                                 type="button"
                                 onClick={() => setSharePopoverTab('current')}
-                                className="text-indigo-400 hover:underline cursor-pointer"
+                                className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium"
                               >
                                 This File
                               </button>{' '}
@@ -1529,36 +1533,36 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                           <>
                             {sharedTreeItems.length > 0 && (
                               <div className="space-y-1.5">
-                                <div className="text-[10px] font-semibold uppercase tracking-wider text-indigo-300">
+                                <div className="text-[10px] font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
                                   File Tree Links ({sharedTreeItems.length})
                                 </div>
                                 {sharedTreeItems.map((item) => (
                                   <div
                                     key={item.treeSlug}
-                                    className={`p-2 rounded-xl border space-y-1.5 ${
+                                    className={`p-2.5 rounded-xl border space-y-1.5 ${
                                       item.isActive
-                                        ? 'bg-indigo-950/30 border-indigo-500/40'
-                                        : 'bg-black/45 border-neutral-800'
+                                        ? 'bg-indigo-50/80 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-500/40'
+                                        : 'bg-slate-50 dark:bg-[#171a24] border-slate-200 dark:border-white/[0.09]'
                                     }`}
                                   >
                                     <div className="flex items-center justify-between gap-2">
                                       <div className="flex items-center gap-1.5 min-w-0">
-                                        <GitFork className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                                        <span className="font-semibold text-[11px] text-white truncate">
+                                        <GitFork className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                                        <span className="font-semibold text-[11px] text-slate-900 dark:text-white truncate">
                                           {item.workspaceName} ({item.docs.length} files)
                                         </span>
                                       </div>
                                       <span
-                                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
+                                        className={`text-[9.5px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
                                           item.isActive
-                                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                                            : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                            ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border-emerald-300 dark:border-emerald-500/35'
+                                            : 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-500/35'
                                         }`}
                                       >
                                         {getRemainingShareTimeLabel(item.expiresAt)}
                                       </span>
                                     </div>
-                                    <div className="text-[10px] font-mono text-neutral-400 truncate">
+                                    <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate bg-white/80 dark:bg-[#080a10] border border-slate-200/80 dark:border-white/[0.08] rounded px-2 py-1">
                                       {item.url}
                                     </div>
                                     <div className="flex items-center justify-between gap-1.5">
@@ -1566,10 +1570,10 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                         <button
                                           type="button"
                                           onClick={() => handleCopyShareUrl(`all-tree-${item.treeSlug}`, item.url)}
-                                          className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-[10px] font-medium cursor-pointer flex items-center gap-1"
+                                          className="px-2 py-1 rounded-md bg-white dark:bg-[#222636] hover:bg-slate-100 dark:hover:bg-[#2c3145] border border-slate-200 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[10px] font-medium cursor-pointer flex items-center gap-1 transition-colors"
                                         >
                                           {copiedLinkKey === `all-tree-${item.treeSlug}` ? (
-                                            <Check className="w-2.5 h-2.5 text-emerald-400" />
+                                            <Check className="w-2.5 h-2.5 text-emerald-500 dark:text-emerald-400" />
                                           ) : (
                                             <Copy className="w-2.5 h-2.5" />
                                           )}
@@ -1579,7 +1583,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                           type="button"
                                           disabled={shareState.busy}
                                           onClick={() => handlePublishWithScope('tree', item.rootDoc.id)}
-                                          className="px-2 py-0.5 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white text-[10px] font-medium cursor-pointer flex items-center gap-1"
+                                          className="px-2 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-medium cursor-pointer flex items-center gap-1 transition-colors"
                                         >
                                           <RefreshCw className="w-2.5 h-2.5" />
                                           <span>Renew 7d</span>
@@ -1590,7 +1594,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                           <button
                                             type="button"
                                             onClick={() => onUnpublishShareLink('tree', item.rootDoc.id)}
-                                            className="px-1.5 py-0.5 rounded bg-neutral-900 hover:bg-rose-950/60 border border-neutral-800 text-neutral-300 hover:text-rose-200 text-[10px] cursor-pointer"
+                                            className="px-2 py-1 rounded-md bg-white dark:bg-[#10121b] hover:bg-rose-50 dark:hover:bg-rose-950/60 border border-slate-200 dark:border-white/[0.12] hover:border-rose-300 dark:hover:border-rose-500/40 text-slate-700 dark:text-slate-200 hover:text-rose-700 dark:hover:text-rose-200 text-[10px] cursor-pointer transition-colors"
                                           >
                                             Unshare
                                           </button>
@@ -1600,7 +1604,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                             href={item.url}
                                             target="_blank"
                                             rel="noopener noreferrer"
-                                            className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold flex items-center gap-1"
+                                            className="px-2 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold flex items-center gap-1 transition-colors"
                                           >
                                             <span>Open</span>
                                             <ExternalLink className="w-2.5 h-2.5" />
@@ -1615,36 +1619,36 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
 
                             {fileShareItems.length > 0 && (
                               <div className="space-y-1.5">
-                                <div className="text-[10px] font-semibold uppercase tracking-wider text-sky-300">
+                                <div className="text-[10px] font-semibold uppercase tracking-wider text-sky-700 dark:text-sky-300">
                                   Single-File Links ({fileShareItems.length})
                                 </div>
                                 {fileShareItems.map((item) => (
                                   <div
                                     key={item.doc.id}
-                                    className={`p-2 rounded-xl border space-y-1.5 ${
+                                    className={`p-2.5 rounded-xl border space-y-1.5 ${
                                       item.isActive
-                                        ? 'bg-emerald-950/25 border-emerald-500/35'
-                                        : 'bg-black/45 border-neutral-800'
+                                        ? 'bg-emerald-50/75 dark:bg-emerald-950/25 border-emerald-200 dark:border-emerald-500/35'
+                                        : 'bg-slate-50 dark:bg-[#171a24] border-slate-200 dark:border-white/[0.09]'
                                     }`}
                                   >
                                     <div className="flex items-center justify-between gap-2">
                                       <div className="flex items-center gap-1.5 min-w-0">
-                                        <FileText className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                                        <span className="font-semibold text-[11px] text-white truncate">
+                                        <FileText className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                                        <span className="font-semibold text-[11px] text-slate-900 dark:text-white truncate">
                                           {item.doc.title || 'Untitled Jotting'}
                                         </span>
                                       </div>
                                       <span
-                                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
+                                        className={`text-[9.5px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
                                           item.isActive
-                                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                                            : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                            ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border-emerald-300 dark:border-emerald-500/35'
+                                            : 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-500/35'
                                         }`}
                                       >
                                         {getRemainingShareTimeLabel(item.expiresAt)}
                                       </span>
                                     </div>
-                                    <div className="text-[10px] font-mono text-neutral-400 truncate">
+                                    <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate bg-white/80 dark:bg-[#080a10] border border-slate-200/80 dark:border-white/[0.08] rounded px-2 py-1">
                                       {item.url}
                                     </div>
                                     <div className="flex items-center justify-between gap-1.5">
@@ -1652,10 +1656,10 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                         <button
                                           type="button"
                                           onClick={() => handleCopyShareUrl(`all-file-${item.doc.id}`, item.url)}
-                                          className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-[10px] font-medium cursor-pointer flex items-center gap-1"
+                                          className="px-2 py-1 rounded-md bg-white dark:bg-[#222636] hover:bg-slate-100 dark:hover:bg-[#2c3145] border border-slate-200 dark:border-white/[0.12] text-slate-800 dark:text-slate-100 text-[10px] font-medium cursor-pointer flex items-center gap-1 transition-colors"
                                         >
                                           {copiedLinkKey === `all-file-${item.doc.id}` ? (
-                                            <Check className="w-2.5 h-2.5 text-emerald-400" />
+                                            <Check className="w-2.5 h-2.5 text-emerald-500 dark:text-emerald-400" />
                                           ) : (
                                             <Copy className="w-2.5 h-2.5" />
                                           )}
@@ -1665,7 +1669,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                           type="button"
                                           disabled={shareState.busy}
                                           onClick={() => handlePublishWithScope('file', item.doc.id)}
-                                          className="px-2 py-0.5 rounded bg-sky-600/80 hover:bg-sky-500 text-white text-[10px] font-medium cursor-pointer flex items-center gap-1"
+                                          className="px-2 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-medium cursor-pointer flex items-center gap-1 transition-colors"
                                         >
                                           <RefreshCw className="w-2.5 h-2.5" />
                                           <span>Renew 7d</span>
@@ -1676,7 +1680,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                           <button
                                             type="button"
                                             onClick={() => onUnpublishShareLink('file', item.doc.id)}
-                                            className="px-1.5 py-0.5 rounded bg-neutral-900 hover:bg-rose-950/60 border border-neutral-800 text-neutral-300 hover:text-rose-200 text-[10px] cursor-pointer"
+                                            className="px-2 py-1 rounded-md bg-white dark:bg-[#10121b] hover:bg-rose-50 dark:hover:bg-rose-950/60 border border-slate-200 dark:border-white/[0.12] hover:border-rose-300 dark:hover:border-rose-500/40 text-slate-700 dark:text-slate-200 hover:text-rose-700 dark:hover:text-rose-200 text-[10px] cursor-pointer transition-colors"
                                           >
                                             Unshare
                                           </button>
@@ -1686,7 +1690,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                                             href={item.url}
                                             target="_blank"
                                             rel="noopener noreferrer"
-                                            className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold flex items-center gap-1"
+                                            className="px-2 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold flex items-center gap-1 transition-colors"
                                           >
                                             <span>Open</span>
                                             <ExternalLink className="w-2.5 h-2.5" />
@@ -1712,7 +1716,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
           {/* Live Collaborator Presence Pills */}
           {activeCollaborators.length > 0 && (
             <div
-              className="hidden md:flex items-center -space-x-1 h-[24px] px-1.5 py-0 rounded-lg bg-[#14151c] border border-emerald-500/30 shrink-0"
+              className="hidden md:flex items-center -space-x-1 h-[24px] px-1.5 py-0 rounded-lg bg-white dark:bg-[#14151c] border border-emerald-400/50 dark:border-emerald-500/30 shrink-0"
               title={activeCollaborators
                 .map((c) => `${c.name}${c.activeDocId === activeTabDocId ? ' (viewing this note)' : ''}`)
                 .join(', ')}
@@ -1724,7 +1728,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                   <span
                     key={peer.clientId}
                     className={`w-4 h-4 rounded-full flex items-center justify-center text-[8px] font-bold text-white border ${
-                      onSameDoc ? 'border-emerald-400 ring-1 ring-emerald-400/50' : 'border-neutral-900'
+                      onSameDoc ? 'border-emerald-400 ring-1 ring-emerald-400/50' : 'border-white dark:border-neutral-900'
                     }`}
                     style={{ backgroundColor: peer.color || '#6366f1' }}
                   >
@@ -1733,7 +1737,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                 );
               })}
               {activeCollaborators.length > 4 && (
-                <span className="w-4 h-4 rounded-full flex items-center justify-center text-[8px] font-bold bg-neutral-800 text-neutral-200 border border-neutral-900">
+                <span className="w-4 h-4 rounded-full flex items-center justify-center text-[8px] font-bold bg-slate-200 dark:bg-neutral-800 text-slate-800 dark:text-neutral-200 border border-white dark:border-neutral-900">
                   +{activeCollaborators.length - 4}
                 </span>
               )}
@@ -2205,8 +2209,8 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                           </span>
                         )}
                       </button>
-                      {/* UNDER PRODUCTION (HIDDEN): Live publishing & community items gated by LIVE_PUBLISHING_ENABLED */}
-                      {LIVE_PUBLISHING_ENABLED && (
+                      {/* Live publishing actions: open for global release flag OR verified developer account */}
+                      {(LIVE_PUBLISHING_ENABLED || isDevUser) && (
                         <>
                           <button
                             type="button"
@@ -2223,6 +2227,8 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                             <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
                               {isActiveWorkspaceLive ? (
                                 <span className="text-emerald-600 dark:text-emerald-400">LIVE</span>
+                              ) : isDevUser ? (
+                                <span className="text-indigo-600 dark:text-indigo-300 font-mono">DEV</span>
                               ) : (
                                 <>
                                   <Crown className="w-2.5 h-2.5" />
@@ -2247,19 +2253,21 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                               <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">LIVE</span>
                             )}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsProfileMenuOpen(false);
-                              onOpenProfileModal('explore');
-                            }}
-                            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-white/[0.06] text-slate-700 dark:text-neutral-200 transition-colors cursor-pointer"
-                          >
-                            <span className="flex items-center gap-2">
-                              <Compass className="w-3.5 h-3.5 text-slate-500 dark:text-neutral-400" />
-                              <span>Explore Live Community</span>
-                            </span>
-                          </button>
+                          {LIVE_PUBLISHING_ENABLED && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsProfileMenuOpen(false);
+                                onOpenProfileModal('explore');
+                              }}
+                              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-white/[0.06] text-slate-700 dark:text-neutral-200 transition-colors cursor-pointer"
+                            >
+                              <span className="flex items-center gap-2">
+                                <Compass className="w-3.5 h-3.5 text-slate-500 dark:text-neutral-400" />
+                                <span>Explore Live Community</span>
+                              </span>
+                            </button>
+                          )}
                         </>
                       )}
                     </div>

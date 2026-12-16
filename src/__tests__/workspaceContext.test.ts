@@ -5,6 +5,7 @@ import {
   reorderWorkspaceContextIds,
 } from '../components/WorkspaceContextPanel';
 import { isMarkdownJottingDoc } from '../utils/wikilinkParser';
+import { resolveLiveWorkspaceDocuments } from '../lib/profileLiveApi';
 
 const makeDoc = (overrides: Partial<JotDocument>): JotDocument => ({
   id: 'doc-1',
@@ -69,5 +70,41 @@ describe('workspaceContext sequence logic', () => {
       'doc-2',
       'doc-3',
     ]);
+  });
+
+  it('resolves live workspace documents for context, custom, and all modes', () => {
+    const docs: JotDocument[] = [
+      makeDoc({ id: 'md-1', title: 'One', workspaceId: 'ws-dev' }),
+      makeDoc({ id: 'md-2', title: 'Two', workspaceId: 'ws-dev' }),
+      makeDoc({ id: 'canvas-1', title: 'Board.canvas', type: 'mindmap', workspaceId: 'ws-dev' }),
+      makeDoc({ id: 'md-other', title: 'Other', workspaceId: 'ws-other' }),
+      makeDoc({ id: 'md-deleted', title: 'Trash', workspaceId: 'ws-dev', isDeleted: true }),
+    ];
+
+    const contextResolved = resolveLiveWorkspaceDocuments({
+      workspaceId: 'ws-dev',
+      fallbackWorkspaceId: 'ws-dev',
+      allDocuments: docs,
+      contextMode: 'context',
+      workspaceContextDocIds: ['md-2', 'canvas-1', 'md-1', 'md-deleted'],
+    });
+    expect(contextResolved.map((d) => d.id)).toEqual(['md-2', 'md-1']);
+
+    const customResolved = resolveLiveWorkspaceDocuments({
+      workspaceId: 'ws-dev',
+      fallbackWorkspaceId: 'ws-dev',
+      allDocuments: docs,
+      contextMode: 'custom',
+      selectedDocIds: ['canvas-1', 'md-1', 'md-deleted'],
+    });
+    expect(customResolved.map((d) => d.id)).toEqual(['canvas-1', 'md-1']);
+
+    const allResolved = resolveLiveWorkspaceDocuments({
+      workspaceId: 'ws-dev',
+      fallbackWorkspaceId: 'ws-dev',
+      allDocuments: docs,
+      contextMode: 'all',
+    });
+    expect(allResolved.map((d) => d.id)).toEqual(['md-1', 'md-2', 'canvas-1']);
   });
 });

@@ -4608,8 +4608,11 @@ function parseEmailAllowlist(...rawValues: Array<string | undefined>): Set<strin
   return result;
 }
 
+const BUILTIN_DEVELOPER_EMAILS = "jashoskam@gmail.com";
+
 function getDeveloperAllowlist(): Set<string> {
   return parseEmailAllowlist(
+    BUILTIN_DEVELOPER_EMAILS,
     process.env.ADMIN_EMAILS,
     process.env.DEVELOPER_EMAILS,
     process.env.DEVELOPER_EMAIL
@@ -7003,20 +7006,21 @@ app.get("/api/profiles/check-handle", publicReadRateLimiter, optionalAuth, (req:
 });
 
 // ============================================================================
-// UNDER PRODUCTION (HIDDEN — NOT EXPOSED ON SERVER)
-// Live Publishing & Explore Live Community routes (`/api/live/*`) are disabled
-// until development is complete. See README.md and DOCUMENTATION.md.
+// UNDER PRODUCTION (DEVELOPER-GATED LIVE PUBLISHING)
+// Live Publishing routes (`/api/live/*`) remain restricted to verified developer
+// accounts (such as jashoskam@gmail.com) while general public Explore Live stays gated.
 // ============================================================================
 const LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED = false;
 
-// Public: view anyone's profile (no private data/email; live lists hidden while under production)
+// Public: view anyone's profile (no private data/email; live lists visible when public or developer-owned)
 app.get("/api/profiles/public/:handle", publicReadRateLimiter, (req, res) => {
   const handle = String(req.params.handle || "");
   const bundle = getPublicProfileByHandle(handle);
   if (!bundle) {
     return res.status(404).json({ error: "Profile not found." });
   }
-  if (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED) {
+  const isDevOwner = bundle.profile.planTier === "developer";
+  if (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED && !isDevOwner) {
     return res.json({
       ...bundle,
       liveWorkspaces: [],
@@ -7026,142 +7030,176 @@ app.get("/api/profiles/public/:handle", publicReadRateLimiter, (req, res) => {
   return res.json(bundle);
 });
 
-if (LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED) {
-  // Pro-only (server-enforced): publish or live-sync a workspace for anyone to view
-  app.post("/api/live/publish-workspace", requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      if (!req.authUser?.id) {
-        return res.status(401).json({ error: "Authentication required." });
-      }
-      const entitlement = await resolveServerUserEntitlement(req);
-      if (!entitlement.isPro) {
-        return res.status(403).json({
-          error: "Pro plan is required to publish live workspaces. Upgrade to Pro to keep your workspace live for anyone to view.",
-          code: "PRO_REQUIRED",
-        });
-      }
-
-      const owner = getOrCreateUserProfile({
-        userId: req.authUser.id,
-        email: req.authUser.email,
-        displayName: entitlement.displayName,
-        avatarUrl: entitlement.avatarUrl,
-        planTier: entitlement.planTier,
-        isPro: entitlement.isPro,
-      });
-
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const result = publishLiveWorkspace({
-        owner,
-        workspaceId: typeof body.workspaceId === "string" ? body.workspaceId : "",
-        title: typeof body.title === "string" ? body.title : "Live Workspace",
-        description: typeof body.description === "string" ? body.description : "",
-        requestedSlug: typeof body.requestedSlug === "string" ? body.requestedSlug : undefined,
-        themeAccent: typeof body.themeAccent === "string" ? body.themeAccent : undefined,
-        documents: body.documents,
-      });
-
-      if (result.error || !result.liveWorkspace) {
-        return res.status(result.status || 400).json({ error: result.error || "Unable to publish workspace." });
-      }
-
-      const { ownerId: _o, ...safeWorkspace } = result.liveWorkspace;
-      return res.json({ liveWorkspace: safeWorkspace });
-    } catch (err: any) {
-      return res.status(500).json({ error: err?.message || "Failed to publish live workspace." });
-    }
-  });
-
-  // Owner-only: unpublish a live workspace
-  app.delete("/api/live/publish-workspace/:workspaceId", requireAuth, (req: AuthenticatedRequest, res) => {
+// Developer/Pro-only (server-enforced): publish or live-sync a workspace for anyone to view
+app.post("/api/live/publish-workspace", requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
     if (!req.authUser?.id) {
       return res.status(401).json({ error: "Authentication required." });
     }
-    const removed = unpublishLiveWorkspace(req.authUser.id, String(req.params.workspaceId || ""));
-    return res.json({ unpublished: removed });
-  });
-
-  // Pro-only (server-enforced): publish or live-sync a specific jotting
-  app.post("/api/live/publish-jotting", requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      if (!req.authUser?.id) {
-        return res.status(401).json({ error: "Authentication required." });
-      }
-      const entitlement = await resolveServerUserEntitlement(req);
-      if (!entitlement.isPro) {
-        return res.status(403).json({
-          error: "Pro plan is required to post live jottings. Upgrade to Pro to publish individual jottings to your profile.",
-          code: "PRO_REQUIRED",
-        });
-      }
-
-      const owner = getOrCreateUserProfile({
-        userId: req.authUser.id,
-        email: req.authUser.email,
-        displayName: entitlement.displayName,
-        avatarUrl: entitlement.avatarUrl,
-        planTier: entitlement.planTier,
-        isPro: entitlement.isPro,
+    const isDev = isDeveloperAccount(req.authUser?.email);
+    if (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED && !isDev) {
+      return res.status(403).json({
+        error: "Live workspace publishing is currently restricted to verified developer accounts.",
+        code: "LIVE_PUBLISHING_DEV_ONLY",
       });
-
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const result = publishLiveJotting({
-        owner,
-        docId: typeof body.docId === "string" ? body.docId : "",
-        workspaceId: typeof body.workspaceId === "string" ? body.workspaceId : "",
-        workspaceName: typeof body.workspaceName === "string" ? body.workspaceName : "My Workspace",
-        title: typeof body.title === "string" ? body.title : "Untitled Jotting",
-        summary: typeof body.summary === "string" ? body.summary : undefined,
-        tags: body.tags,
-        requestedSlug: typeof body.requestedSlug === "string" ? body.requestedSlug : undefined,
-        blocks: body.blocks,
-      });
-
-      if (result.error || !result.liveJotting) {
-        return res.status(result.status || 400).json({ error: result.error || "Unable to publish jotting." });
-      }
-
-      const { ownerId: _o, ...safeJotting } = result.liveJotting;
-      return res.json({ liveJotting: safeJotting });
-    } catch (err: any) {
-      return res.status(500).json({ error: err?.message || "Failed to publish live jotting." });
     }
-  });
+    const entitlement = await resolveServerUserEntitlement(req);
+    if (!entitlement.isPro && !isDev) {
+      return res.status(403).json({
+        error: "Pro plan is required to publish live workspaces. Upgrade to Pro to keep your workspace live for anyone to view.",
+        code: "PRO_REQUIRED",
+      });
+    }
 
-  // Owner-only: unpublish a live jotting
-  app.delete("/api/live/publish-jotting/:docId", requireAuth, (req: AuthenticatedRequest, res) => {
+    const owner = getOrCreateUserProfile({
+      userId: req.authUser.id,
+      email: req.authUser.email,
+      displayName: entitlement.displayName,
+      avatarUrl: entitlement.avatarUrl,
+      planTier: isDev ? "developer" : entitlement.planTier,
+      isPro: isDev ? true : entitlement.isPro,
+    });
+
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const result = publishLiveWorkspace({
+      owner,
+      workspaceId: typeof body.workspaceId === "string" ? body.workspaceId : "",
+      title: typeof body.title === "string" ? body.title : "Live Workspace",
+      description: typeof body.description === "string" ? body.description : "",
+      requestedSlug: typeof body.requestedSlug === "string" ? body.requestedSlug : undefined,
+      themeAccent: typeof body.themeAccent === "string" ? body.themeAccent : undefined,
+      contextMode:
+        body.contextMode === "context" || body.contextMode === "custom" || body.contextMode === "all"
+          ? body.contextMode
+          : "all",
+      selectedDocIds: body.selectedDocIds,
+      documents: body.documents,
+    });
+
+    if (result.error || !result.liveWorkspace) {
+      return res.status(result.status || 400).json({ error: result.error || "Unable to publish workspace." });
+    }
+
+    const { ownerId: _o, ...safeWorkspace } = result.liveWorkspace;
+    return res.json({ liveWorkspace: safeWorkspace });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Failed to publish live workspace." });
+  }
+});
+
+// Owner-only: unpublish a live workspace
+app.delete("/api/live/publish-workspace/:workspaceId", requireAuth, (req: AuthenticatedRequest, res) => {
+  if (!req.authUser?.id) {
+    return res.status(401).json({ error: "Authentication required." });
+  }
+  const isDev = isDeveloperAccount(req.authUser?.email);
+  if (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED && !isDev) {
+    return res.status(403).json({
+      error: "Live workspace publishing is currently restricted to verified developer accounts.",
+      code: "LIVE_PUBLISHING_DEV_ONLY",
+    });
+  }
+  const removed = unpublishLiveWorkspace(req.authUser.id, String(req.params.workspaceId || ""));
+  return res.json({ unpublished: removed });
+});
+
+// Developer/Pro-only (server-enforced): publish or live-sync a specific jotting
+app.post("/api/live/publish-jotting", requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
     if (!req.authUser?.id) {
       return res.status(401).json({ error: "Authentication required." });
     }
-    const removed = unpublishLiveJotting(req.authUser.id, String(req.params.docId || ""));
-    return res.json({ unpublished: removed });
-  });
-
-  // Public: explore live Pro workspaces, live jottings, and member profiles
-  app.get("/api/live/feed", publicReadRateLimiter, (_req, res) => {
-    return res.json(getPublicLiveFeed());
-  });
-
-  // Public: read a live posted workspace
-  app.get("/api/live/workspace/:slug", publicReadRateLimiter, (req, res) => {
-    const silent = req.query.silent === "1";
-    const ws = getLiveWorkspaceBySlug(String(req.params.slug || ""), !silent);
-    if (!ws) {
-      return res.status(404).json({ error: "Live workspace not found or taken offline." });
+    const isDev = isDeveloperAccount(req.authUser?.email);
+    if (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED && !isDev) {
+      return res.status(403).json({
+        error: "Live jotting publishing is currently restricted to verified developer accounts.",
+        code: "LIVE_PUBLISHING_DEV_ONLY",
+      });
     }
-    return res.json({ liveWorkspace: ws });
-  });
-
-  // Public: read a live posted jotting
-  app.get("/api/live/jotting/:slug", publicReadRateLimiter, (req, res) => {
-    const silent = req.query.silent === "1";
-    const jot = getLiveJottingBySlug(String(req.params.slug || ""), !silent);
-    if (!jot) {
-      return res.status(404).json({ error: "Live jotting not found or taken offline." });
+    const entitlement = await resolveServerUserEntitlement(req);
+    if (!entitlement.isPro && !isDev) {
+      return res.status(403).json({
+        error: "Pro plan is required to post live jottings. Upgrade to Pro to publish individual jottings to your profile.",
+        code: "PRO_REQUIRED",
+      });
     }
-    return res.json({ liveJotting: jot });
-  });
-}
+
+    const owner = getOrCreateUserProfile({
+      userId: req.authUser.id,
+      email: req.authUser.email,
+      displayName: entitlement.displayName,
+      avatarUrl: entitlement.avatarUrl,
+      planTier: isDev ? "developer" : entitlement.planTier,
+      isPro: isDev ? true : entitlement.isPro,
+    });
+
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const result = publishLiveJotting({
+      owner,
+      docId: typeof body.docId === "string" ? body.docId : "",
+      workspaceId: typeof body.workspaceId === "string" ? body.workspaceId : "",
+      workspaceName: typeof body.workspaceName === "string" ? body.workspaceName : "My Workspace",
+      title: typeof body.title === "string" ? body.title : "Untitled Jotting",
+      summary: typeof body.summary === "string" ? body.summary : undefined,
+      tags: body.tags,
+      requestedSlug: typeof body.requestedSlug === "string" ? body.requestedSlug : undefined,
+      blocks: body.blocks,
+    });
+
+    if (result.error || !result.liveJotting) {
+      return res.status(result.status || 400).json({ error: result.error || "Unable to publish jotting." });
+    }
+
+    const { ownerId: _o, ...safeJotting } = result.liveJotting;
+    return res.json({ liveJotting: safeJotting });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Failed to publish live jotting." });
+  }
+});
+
+// Owner-only: unpublish a live jotting
+app.delete("/api/live/publish-jotting/:docId", requireAuth, (req: AuthenticatedRequest, res) => {
+  if (!req.authUser?.id) {
+    return res.status(401).json({ error: "Authentication required." });
+  }
+  const isDev = isDeveloperAccount(req.authUser?.email);
+  if (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED && !isDev) {
+    return res.status(403).json({
+      error: "Live jotting publishing is currently restricted to verified developer accounts.",
+      code: "LIVE_PUBLISHING_DEV_ONLY",
+    });
+  }
+  const removed = unpublishLiveJotting(req.authUser.id, String(req.params.docId || ""));
+  return res.json({ unpublished: removed });
+});
+
+// Public: explore live Pro workspaces, live jottings, and member profiles (hidden while under production unless enabled)
+app.get("/api/live/feed", publicReadRateLimiter, (_req, res) => {
+  if (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED) {
+    return res.status(404).json({ error: "Explore Live Community is currently unavailable." });
+  }
+  return res.json(getPublicLiveFeed());
+});
+
+// Public: read a live posted workspace (viewable by link when public or published by verified developer)
+app.get("/api/live/workspace/:slug", publicReadRateLimiter, (req, res) => {
+  const silent = req.query.silent === "1";
+  const ws = getLiveWorkspaceBySlug(String(req.params.slug || ""), !silent);
+  if (!ws || (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED && ws.ownerProfile?.planTier !== "developer")) {
+    return res.status(404).json({ error: "Live workspace not found or taken offline." });
+  }
+  return res.json({ liveWorkspace: ws });
+});
+
+// Public: read a live posted jotting (viewable by link when public or published by verified developer)
+app.get("/api/live/jotting/:slug", publicReadRateLimiter, (req, res) => {
+  const silent = req.query.silent === "1";
+  const jot = getLiveJottingBySlug(String(req.params.slug || ""), !silent);
+  if (!jot || (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED && jot.ownerProfile?.planTier !== "developer")) {
+    return res.status(404).json({ error: "Live jotting not found or taken offline." });
+  }
+  return res.json({ liveJotting: jot });
+});
 
 // ============================================================================
 // SEO Crawling (robots.txt, sitemap.xml), Public Contact & Consent-Gated Analytics

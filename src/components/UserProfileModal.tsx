@@ -17,6 +17,7 @@ import {
   Globe,
   Layers,
   Link2,
+  ListOrdered,
   Lock,
   Mail,
   MapPin,
@@ -38,14 +39,17 @@ import {
   fetchPublicLiveFeedApi,
   LiveFeedBundle,
   LiveJottingSummary,
+  LiveWorkspaceContextMode,
   LiveWorkspaceSummary,
   publishJottingLiveApi,
   publishWorkspaceLiveApi,
+  resolveLiveWorkspaceDocuments,
   unpublishJottingLiveApi,
   unpublishWorkspaceLiveApi,
   updateMyProfile,
   UserProfileRecord,
 } from '../lib/profileLiveApi';
+import { isDeveloperAccount } from '../lib/supabase';
 import { LIVE_PUBLISHING_ENABLED } from '../utils/featureFlags';
 
 export type ProfileModalTab = 'profile' | 'publish-workspace' | 'publish-jotting' | 'explore';
@@ -59,6 +63,7 @@ interface UserProfileModalProps {
   workspaces: Workspace[];
   activeWorkspaceId: string;
   documents: JotDocument[];
+  workspaceContextByWs?: Record<string, string[]>;
   currentDocId?: string;
   profile: UserProfileRecord | null;
   liveWorkspaces: LiveWorkspaceSummary[];
@@ -236,6 +241,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   workspaces,
   activeWorkspaceId,
   documents,
+  workspaceContextByWs = {},
   currentDocId,
   profile,
   liveWorkspaces,
@@ -245,6 +251,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   onOpenPlanModal,
   onNavigateToPublicRoute,
 }) => {
+  const isDevAccount = isDeveloperAccount(user?.email);
+  const canPublishLive = LIVE_PUBLISHING_ENABLED || isDevAccount;
   const [activeTab, setActiveTab] = useState<ProfileModalTab>(initialTab);
   const [isEditingProfile, setIsEditingProfile] = useState(false);
 
@@ -269,8 +277,10 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Publish Workspace custom descriptions & slugs
+  // Publish Workspace custom descriptions, context mode & custom selected doc IDs
   const [wsDescMap, setWsDescMap] = useState<Record<string, string>>({});
+  const [wsContextModeMap, setWsContextModeMap] = useState<Record<string, LiveWorkspaceContextMode>>({});
+  const [wsCustomDocIdsMap, setWsCustomDocIdsMap] = useState<Record<string, string[]>>({});
   const [jottingSearch, setJottingSearch] = useState('');
 
   // Explore live community feed
@@ -280,15 +290,22 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const effectiveIsPro = Boolean(
-    isProUser || profile?.isPro || userPlan === 'pro' || userPlan === 'team' || userPlan === 'developer'
+    isProUser ||
+      isDevAccount ||
+      profile?.isPro ||
+      userPlan === 'pro' ||
+      userPlan === 'team' ||
+      userPlan === 'developer'
   );
 
   useEffect(() => {
     if (!isOpen) return;
-    setActiveTab(LIVE_PUBLISHING_ENABLED ? initialTab : 'profile');
+    const requestedTab =
+      initialTab === 'explore' && !LIVE_PUBLISHING_ENABLED ? 'profile' : initialTab;
+    setActiveTab(canPublishLive ? requestedTab : 'profile');
     setFeedback(null);
     setIsEditingProfile(false);
-  }, [isOpen, initialTab]);
+  }, [isOpen, initialTab, canPublishLive]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -490,14 +507,44 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
       onOpenPlanModal();
       return;
     }
+    const liveEntry = liveWsByWorkspaceId.get(ws.id);
+    const wsContextIds = workspaceContextByWs[ws.id] || [];
+    const defaultMode: LiveWorkspaceContextMode =
+      liveEntry?.contextMode || (wsContextIds.length > 0 ? 'context' : 'all');
+    const contextMode: LiveWorkspaceContextMode = wsContextModeMap[ws.id] || defaultMode;
+    const customDocIds = wsCustomDocIdsMap[ws.id] ?? liveEntry?.selectedDocIds ?? wsContextIds;
+
+    const wsDocs = resolveLiveWorkspaceDocuments({
+      workspaceId: ws.id,
+      fallbackWorkspaceId: workspaces[0]?.id,
+      allDocuments: activeDocs,
+      contextMode,
+      workspaceContextDocIds: wsContextIds,
+      selectedDocIds: customDocIds,
+    });
+
+    if (wsDocs.length === 0) {
+      setFeedback({
+        type: 'error',
+        text:
+          contextMode === 'context'
+            ? `"${ws.name}" has no notes in its Workspace Context yet. Add notes in the Workspace Context panel, or switch to All Notes / Custom Selection.`
+            : contextMode === 'custom'
+            ? `Select at least one note in Custom Selection before posting "${ws.name}" live.`
+            : `"${ws.name}" has no active notes to publish yet.`,
+      });
+      return;
+    }
+
     setBusyKey(`ws:${ws.id}`);
     setFeedback(null);
-    const wsDocs = activeDocs.filter((d) => (d.workspaceId || workspaces[0]?.id) === ws.id);
     const result = await publishWorkspaceLiveApi({
       workspace: ws,
       documents: wsDocs,
       description: wsDescMap[ws.id] ?? ws.description ?? '',
       themeAccent: profile?.accentColor || 'indigo',
+      contextMode,
+      selectedDocIds: contextMode === 'custom' ? customDocIds : undefined,
     });
     setBusyKey(null);
     if (result.error) {
@@ -510,7 +557,13 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     await refreshBundle();
     setFeedback({
       type: 'success',
-      text: `"${ws.name}" is now LIVE! Any edits you make will stay synced automatically.`,
+      text: `"${ws.name}" is now LIVE (${wsDocs.length} note${wsDocs.length === 1 ? '' : 's'} via ${
+        contextMode === 'context'
+          ? 'Workspace Context'
+          : contextMode === 'custom'
+          ? 'Custom Selection'
+          : 'All Workspace Notes'
+      })! Edits stay synced automatically.`,
     });
   };
 
@@ -630,7 +683,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                 </>
               )}
             </button>
-            {LIVE_PUBLISHING_ENABLED && (
+            {canPublishLive && (
               <button
                 type="button"
                 onClick={() => {
@@ -655,8 +708,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
           </div>
         </div>
 
-        {/* Navigation Tabs (only shown when Live Publishing tabs are active) */}
-        {LIVE_PUBLISHING_ENABLED && (
+        {/* Navigation Tabs */}
+        {canPublishLive && (
           <div className="flex items-center gap-1 px-5 pt-2 border-b border-slate-200 dark:border-white/[0.08] overflow-x-auto shrink-0">
             {[
               { id: 'profile' as ProfileModalTab, label: 'My Profile', icon: User },
@@ -672,7 +725,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                 icon: FileText,
                 badge: liveJottings.length > 0 ? String(liveJottings.length) : undefined,
               },
-              { id: 'explore' as ProfileModalTab, label: 'Explore Live', icon: Compass },
+              ...(LIVE_PUBLISHING_ENABLED
+                ? [{ id: 'explore' as ProfileModalTab, label: 'Explore Live', icon: Compass }]
+                : []),
             ].map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
@@ -1025,8 +1080,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Quick Summary of Live Published Items (UNDER PRODUCTION - HIDDEN) */}
-                  {LIVE_PUBLISHING_ENABLED && (
+                  {/* Quick Summary of Live Published Items */}
+                  {canPublishLive && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div className="rounded-2xl border border-slate-200 dark:border-white/[0.08] p-4 space-y-3">
                         <div className="flex items-center justify-between">
@@ -1391,8 +1446,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
             </div>
           )}
 
-          {/* TAB 2: POST LIVE WORKSPACES (PRO) */}
-          {LIVE_PUBLISHING_ENABLED && activeTab === 'publish-workspace' && (
+          {/* TAB 2: POST LIVE WORKSPACES (DEVELOPER / PRO) */}
+          {canPublishLive && activeTab === 'publish-workspace' && (
             <div className="p-5 space-y-4">
               {!effectiveIsPro && (
                 <div className="p-4 rounded-2xl border border-indigo-200 dark:border-indigo-500/35 bg-indigo-50/80 dark:bg-indigo-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1419,12 +1474,35 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                 </div>
               )}
 
-              <div className="space-y-3">
+              <div className="space-y-3.5">
                 {workspaces.map((ws) => {
                   const liveEntry = liveWsByWorkspaceId.get(ws.id);
-                  const docCount = activeDocs.filter(
+                  const wsAllDocs = activeDocs.filter(
                     (d) => (d.workspaceId || workspaces[0]?.id) === ws.id
-                  ).length;
+                  );
+                  const wsContextIds = workspaceContextByWs[ws.id] || [];
+                  const contextSequenceDocs = resolveLiveWorkspaceDocuments({
+                    workspaceId: ws.id,
+                    fallbackWorkspaceId: workspaces[0]?.id,
+                    allDocuments: activeDocs,
+                    contextMode: 'context',
+                    workspaceContextDocIds: wsContextIds,
+                  });
+                  const defaultMode: LiveWorkspaceContextMode =
+                    liveEntry?.contextMode || (contextSequenceDocs.length > 0 ? 'context' : 'all');
+                  const selectedMode: LiveWorkspaceContextMode = wsContextModeMap[ws.id] || defaultMode;
+                  const customDocIds =
+                    wsCustomDocIdsMap[ws.id] ??
+                    liveEntry?.selectedDocIds ??
+                    contextSequenceDocs.map((d) => d.id);
+                  const resolvedSelectedDocs = resolveLiveWorkspaceDocuments({
+                    workspaceId: ws.id,
+                    fallbackWorkspaceId: workspaces[0]?.id,
+                    allDocuments: activeDocs,
+                    contextMode: selectedMode,
+                    workspaceContextDocIds: wsContextIds,
+                    selectedDocIds: customDocIds,
+                  });
                   const isActiveWs = ws.id === activeWorkspaceId;
                   const liveUrl = liveEntry ? buildLiveWorkspaceUrl(liveEntry.slug) : '';
                   const isBusy = busyKey === `ws:${ws.id}` || busyKey === `ws-off:${ws.id}`;
@@ -1432,7 +1510,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                   return (
                     <div
                       key={ws.id}
-                      className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50/60 dark:bg-white/[0.02] p-4 space-y-3"
+                      className="rounded-2xl border border-slate-200 dark:border-white/[0.1] bg-slate-50/70 dark:bg-[#111520] p-4 space-y-3.5 shadow-xs"
                     >
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                         <div className="min-w-0 space-y-1">
@@ -1441,24 +1519,28 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                               {ws.name}
                             </span>
                             {isActiveWs && (
-                              <span className="text-[10px] font-mono text-slate-500 dark:text-neutral-400">
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-white/[0.08] text-slate-600 dark:text-slate-300">
                                 Current
                               </span>
                             )}
                             {liveEntry ? (
-                              <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                                 LIVE
                               </span>
                             ) : (
-                              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500 dark:text-neutral-400">
+                              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500 dark:text-slate-400">
                                 <Lock className="w-2.5 h-2.5" />
                                 Private
                               </span>
                             )}
                           </div>
-                          <div className="text-xs text-slate-500 dark:text-neutral-400">
-                            {docCount} active jotting{docCount === 1 ? '' : 's'}
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            {wsAllDocs.length} total jotting{wsAllDocs.length === 1 ? '' : 's'}
+                            {' · '}
+                            <span className="text-indigo-600 dark:text-indigo-300 font-medium">
+                              {resolvedSelectedDocs.length} selected for live post
+                            </span>
                             {liveEntry && (
                               <>
                                 {' · '}
@@ -1482,7 +1564,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                               <button
                                 type="button"
                                 onClick={() => handleCopy(`ws-url:${ws.id}`, liveUrl)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-white/[0.04] hover:bg-slate-100 dark:hover:bg-white/[0.08] text-xs font-medium text-slate-700 dark:text-neutral-200 cursor-pointer"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-white/[0.12] bg-white dark:bg-[#191f2e] hover:bg-slate-100 dark:hover:bg-[#232b3f] text-xs font-medium text-slate-700 dark:text-slate-100 cursor-pointer transition-colors"
                               >
                                 {copiedKey === `ws-url:${ws.id}` ? (
                                   <Check className="w-3.5 h-3.5 text-emerald-500" />
@@ -1497,7 +1579,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                                   onClose();
                                   onNavigateToPublicRoute(`?live-workspace=${encodeURIComponent(liveEntry.slug)}`);
                                 }}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer transition-colors"
                               >
                                 <Globe className="w-3.5 h-3.5" />
                                 <span>Open Live</span>
@@ -1506,19 +1588,20 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => handlePublishWorkspace(ws)}
-                                title="Sync latest workspace changes now"
-                                className="p-1.5 rounded-lg border border-slate-200 dark:border-white/[0.1] text-slate-600 dark:text-neutral-300 hover:bg-slate-100 dark:hover:bg-white/[0.08] cursor-pointer disabled:opacity-50"
+                                title="Publish / sync latest selection changes now"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-500/35 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 text-xs font-medium cursor-pointer disabled:opacity-50 transition-colors"
                               >
                                 <RefreshCw
                                   className={`w-3.5 h-3.5 ${busyKey === `ws:${ws.id}` ? 'animate-spin' : ''}`}
                                 />
+                                <span>Sync</span>
                               </button>
                               <button
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => handleUnpublishWorkspace(ws)}
                                 title="Take workspace offline"
-                                className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer disabled:opacity-50"
+                                className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-500/30 bg-white dark:bg-[#140e13] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer disabled:opacity-50 transition-colors"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -1530,7 +1613,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                               onClick={() => handlePublishWorkspace(ws)}
                               className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
                                 effectiveIsPro
-                                  ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                                  ? 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm'
                                   : 'bg-slate-200 dark:bg-white/[0.08] text-slate-700 dark:text-neutral-300 hover:bg-slate-300 dark:hover:bg-white/[0.12]'
                               }`}
                             >
@@ -1551,6 +1634,186 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                         </div>
                       </div>
 
+                      {/* Workspace Context Choice Selector */}
+                      {effectiveIsPro && (
+                        <div className="rounded-xl border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#090c14] p-3 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                              <ListOrdered className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
+                              <span>Workspace Context to Publish</span>
+                            </div>
+                            <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                              {resolvedSelectedDocs.length} note{resolvedSelectedDocs.length === 1 ? '' : 's'} included
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                            {(
+                              [
+                                {
+                                  id: 'context' as LiveWorkspaceContextMode,
+                                  label: `Workspace Context (${contextSequenceDocs.length})`,
+                                  hint: 'Ordered curated sequence',
+                                },
+                                {
+                                  id: 'all' as LiveWorkspaceContextMode,
+                                  label: `All Workspace Notes (${wsAllDocs.length})`,
+                                  hint: 'Entire workspace tree',
+                                },
+                                {
+                                  id: 'custom' as LiveWorkspaceContextMode,
+                                  label: `Custom Selection (${
+                                    wsCustomDocIdsMap[ws.id]?.length ??
+                                    liveEntry?.selectedDocIds?.length ??
+                                    contextSequenceDocs.length
+                                  })`,
+                                  hint: 'Hand-pick exact notes',
+                                },
+                              ] as const
+                            ).map((option) => {
+                              const isSelected = selectedMode === option.id;
+                              return (
+                                <button
+                                  key={option.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setWsContextModeMap((prev) => ({ ...prev, [ws.id]: option.id }));
+                                    if (option.id === 'custom' && !wsCustomDocIdsMap[ws.id]) {
+                                      const seed =
+                                        liveEntry?.selectedDocIds && liveEntry.selectedDocIds.length > 0
+                                          ? liveEntry.selectedDocIds
+                                          : contextSequenceDocs.length > 0
+                                          ? contextSequenceDocs.map((d) => d.id)
+                                          : wsAllDocs.map((d) => d.id);
+                                      setWsCustomDocIdsMap((prev) => ({ ...prev, [ws.id]: seed }));
+                                    }
+                                  }}
+                                  className={`text-left px-2.5 py-2 rounded-lg border transition-all cursor-pointer ${
+                                    isSelected
+                                      ? 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-400 dark:border-indigo-400/60 text-indigo-950 dark:text-white'
+                                      : 'bg-slate-50 dark:bg-[#121622] border-slate-200 dark:border-white/[0.07] text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-white/20'
+                                  }`}
+                                >
+                                  <div className="text-[11px] font-semibold truncate">{option.label}</div>
+                                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                    {option.hint}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {selectedMode === 'context' && (
+                            <div className="rounded-lg bg-slate-50 dark:bg-[#101420] border border-slate-200/80 dark:border-white/[0.06] p-2.5">
+                              {contextSequenceDocs.length === 0 ? (
+                                <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                                  No files are pinned in this workspace&apos;s Context Sequence yet. Add files in the Workspace Context panel, or pick <strong>All Workspace Notes</strong> / <strong>Custom Selection</strong> above.
+                                </p>
+                              ) : (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {contextSequenceDocs.map((doc, idx) => (
+                                    <span
+                                      key={doc.id}
+                                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-white dark:bg-[#181e2e] border border-slate-200 dark:border-white/[0.08] text-[10.5px] text-slate-800 dark:text-slate-100"
+                                    >
+                                      <span className="font-mono text-[9.5px] text-indigo-600 dark:text-indigo-300 font-semibold">
+                                        {idx + 1}.
+                                      </span>
+                                      <span className="truncate max-w-[180px]">{doc.title || 'Untitled'}</span>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {selectedMode === 'custom' && (
+                            <div className="rounded-lg bg-slate-50 dark:bg-[#101420] border border-slate-200/80 dark:border-white/[0.06] p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+                                <span className="text-slate-500 dark:text-slate-400">
+                                  Choose which notes appear in this live workspace:
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  {contextSequenceDocs.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setWsCustomDocIdsMap((prev) => ({
+                                          ...prev,
+                                          [ws.id]: contextSequenceDocs.map((d) => d.id),
+                                        }))
+                                      }
+                                      className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium cursor-pointer"
+                                    >
+                                      Match Context ({contextSequenceDocs.length})
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setWsCustomDocIdsMap((prev) => ({
+                                        ...prev,
+                                        [ws.id]: wsAllDocs.map((d) => d.id),
+                                      }))
+                                    }
+                                    className="text-slate-600 dark:text-slate-300 hover:underline font-medium cursor-pointer"
+                                  >
+                                    Select All
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setWsCustomDocIdsMap((prev) => ({ ...prev, [ws.id]: [] }))
+                                    }
+                                    className="text-slate-500 dark:text-slate-400 hover:underline cursor-pointer"
+                                  >
+                                    Clear
+                                  </button>
+                                </div>
+                              </div>
+
+                              {wsAllDocs.length === 0 ? (
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  No notes inside this workspace yet.
+                                </p>
+                              ) : (
+                                <div className="max-h-36 overflow-y-auto custom-scrollbar grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-0.5">
+                                  {wsAllDocs.map((doc) => {
+                                    const checked = customDocIds.includes(doc.id);
+                                    return (
+                                      <label
+                                        key={doc.id}
+                                        className={`flex items-center gap-2 px-2 py-1.5 rounded-md border text-[11px] cursor-pointer transition-colors ${
+                                          checked
+                                            ? 'bg-indigo-50/90 dark:bg-indigo-500/15 border-indigo-300 dark:border-indigo-400/50 text-slate-900 dark:text-white'
+                                            : 'bg-white dark:bg-[#161b29] border-slate-200 dark:border-white/[0.07] text-slate-600 dark:text-slate-300'
+                                        }`}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() => {
+                                            setWsCustomDocIdsMap((prev) => {
+                                              const current = prev[ws.id] ?? customDocIds;
+                                              const next = current.includes(doc.id)
+                                                ? current.filter((id) => id !== doc.id)
+                                                : [...current, doc.id];
+                                              return { ...prev, [ws.id]: next };
+                                            });
+                                          }}
+                                          className="accent-indigo-600 rounded cursor-pointer shrink-0"
+                                        />
+                                        <span className="truncate">{doc.title || 'Untitled Note'}</span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {effectiveIsPro && (
                         <input
                           type="text"
@@ -1559,7 +1822,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                             setWsDescMap((prev) => ({ ...prev, [ws.id]: e.target.value }))
                           }
                           placeholder="Optional public description shown to live workspace visitors..."
-                          className="w-full px-3 py-2 rounded-xl bg-white dark:bg-black/40 border border-slate-200 dark:border-white/[0.08] text-xs text-slate-700 dark:text-neutral-200 placeholder-slate-400 dark:placeholder-neutral-500 focus:outline-none focus:border-indigo-500"
+                          className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#080a10] border border-slate-200 dark:border-white/[0.1] text-xs text-slate-700 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                         />
                       )}
                     </div>
@@ -1569,8 +1832,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
             </div>
           )}
 
-          {/* TAB 3: POST SPECIFIC JOTTINGS LIVE (PRO) */}
-          {LIVE_PUBLISHING_ENABLED && activeTab === 'publish-jotting' && (
+          {/* TAB 3: POST SPECIFIC JOTTINGS LIVE (DEVELOPER / PRO) */}
+          {canPublishLive && activeTab === 'publish-jotting' && (
             <div className="p-5 space-y-4">
               {!effectiveIsPro && (
                 <div className="p-4 rounded-2xl border border-indigo-200 dark:border-indigo-500/35 bg-indigo-50/80 dark:bg-indigo-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

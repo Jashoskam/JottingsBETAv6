@@ -60,6 +60,8 @@ export interface LiveDocumentSnapshot {
   blocks: LiveBlockSnapshot[];
 }
 
+export type LiveWorkspaceContextMode = 'context' | 'all' | 'custom';
+
 export interface LiveWorkspaceRecord {
   slug: string;
   workspaceId: string;
@@ -71,6 +73,8 @@ export interface LiveWorkspaceRecord {
   title: string;
   description: string;
   themeAccent: string;
+  contextMode?: LiveWorkspaceContextMode;
+  selectedDocIds?: string[];
   documents: LiveDocumentSnapshot[];
   docCount: number;
   views: number;
@@ -542,7 +546,8 @@ function sanitizeBlocksForLive(rawBlocks: unknown): LiveBlockSnapshot[] {
       type,
       content,
     };
-    if (typeof b.level === 'number' && b.level >= 1 && b.level <= 6) block.level = b.level;
+    const rawLevel = typeof b.level === 'number' ? b.level : b.headingLevel;
+    if (typeof rawLevel === 'number' && rawLevel >= 1 && rawLevel <= 6) block.level = rawLevel;
     if (typeof b.language === 'string') block.language = b.language.slice(0, 32);
     if (typeof b.calloutType === 'string') block.calloutType = b.calloutType.slice(0, 32);
     if (typeof b.title === 'string') block.title = b.title.slice(0, 200);
@@ -551,7 +556,8 @@ function sanitizeBlocksForLive(rawBlocks: unknown): LiveBlockSnapshot[] {
       const safeImg = sanitizeSafeHttpUrl(b.imageUrl);
       if (safeImg) block.imageUrl = safeImg;
     }
-    if (typeof b.imageCaption === 'string') block.imageCaption = b.imageCaption.slice(0, 300);
+    const rawCaption = typeof b.imageCaption === 'string' ? b.imageCaption : b.caption;
+    if (typeof rawCaption === 'string') block.imageCaption = rawCaption.slice(0, 300);
     if (b.tableData && typeof b.tableData === 'object') block.tableData = b.tableData;
     if (b.mindmapData && typeof b.mindmapData === 'object') block.mindmapData = b.mindmapData;
     if (typeof b.diagramCode === 'string') block.diagramCode = b.diagramCode.slice(0, 20000);
@@ -599,6 +605,8 @@ export function publishLiveWorkspace(params: {
   description?: string;
   requestedSlug?: string;
   themeAccent?: string;
+  contextMode?: LiveWorkspaceContextMode;
+  selectedDocIds?: unknown;
   documents: unknown;
 }): { liveWorkspace?: LiveWorkspaceRecord; error?: string; status?: number } {
   const state = loadState();
@@ -609,6 +617,20 @@ export function publishLiveWorkspace(params: {
 
   const cleanTitle = (params.title || 'Live Workspace').trim().slice(0, 120);
   const cleanDescription = (params.description || '').trim().slice(0, 400);
+  const contextMode: LiveWorkspaceContextMode =
+    params.contextMode === 'context' || params.contextMode === 'custom' || params.contextMode === 'all'
+      ? params.contextMode
+      : 'all';
+  const selectedDocIds = Array.isArray(params.selectedDocIds)
+    ? Array.from(
+        new Set(
+          params.selectedDocIds
+            .filter((id): id is string => typeof id === 'string')
+            .map((id) => id.trim().slice(0, 120))
+            .filter(Boolean)
+        )
+      ).slice(0, 80)
+    : undefined;
   const safeDocs = sanitizeDocumentsForLive(params.documents);
   const now = new Date().toISOString();
 
@@ -652,6 +674,8 @@ export function publishLiveWorkspace(params: {
     title: cleanTitle,
     description: cleanDescription,
     themeAccent: sanitizeAccentColor(params.themeAccent || params.owner.accentColor),
+    contextMode,
+    selectedDocIds,
     documents: safeDocs,
     docCount: safeDocs.length,
     views: existingEntry?.views ?? 0,

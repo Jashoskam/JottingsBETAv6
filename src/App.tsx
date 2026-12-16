@@ -101,6 +101,7 @@ import {
   LiveWorkspaceSummary,
   publishJottingLiveApi,
   publishWorkspaceLiveApi,
+  resolveLiveWorkspaceDocuments,
   updateMyProfile,
   UserProfileRecord,
 } from './lib/profileLiveApi';
@@ -7531,10 +7532,16 @@ function WorkspaceApp({
       for (const liveWs of myLiveWorkspaces) {
         const wsObj = workspaces.find((w) => w.id === liveWs.workspaceId);
         if (!wsObj) continue;
-        const wsDocs = activeDocsList.filter(
-          (d) => (d.workspaceId || workspaces[0]?.id) === wsObj.id
-        );
-        const fp = `ws:${wsObj.name}|${wsDocs
+        const mode = liveWs.contextMode || 'all';
+        const wsDocs = resolveLiveWorkspaceDocuments({
+          workspaceId: wsObj.id,
+          fallbackWorkspaceId: workspaces[0]?.id,
+          allDocuments: activeDocsList,
+          contextMode: mode,
+          workspaceContextDocIds: workspaceContextByWs[wsObj.id] || [],
+          selectedDocIds: liveWs.selectedDocIds,
+        });
+        const fp = `ws:${wsObj.name}|${mode}|${(liveWs.selectedDocIds || []).join(',')}|${wsDocs
           .map((d) => `${d.id}:${d.title}:${d.updatedAt}:${d.blocks?.length || 0}`)
           .join(',')}`;
         if (lastLiveSyncFingerprintsRef.current[`ws:${wsObj.id}`] === fp) continue;
@@ -7544,6 +7551,8 @@ function WorkspaceApp({
           documents: wsDocs,
           description: liveWs.description,
           themeAccent: myProfile?.accentColor,
+          contextMode: mode,
+          selectedDocIds: mode === 'custom' ? liveWs.selectedDocIds : undefined,
         });
         anySynced = true;
       }
@@ -7576,7 +7585,7 @@ function WorkspaceApp({
     }, 2200);
 
     return () => window.clearTimeout(timer);
-  }, [user?.id, isProCloudMode, documents, workspaces, myLiveWorkspaces, myLiveJottings, myProfile?.accentColor]);
+  }, [user?.id, isProCloudMode, documents, workspaces, workspaceContextByWs, myLiveWorkspaces, myLiveJottings, myProfile?.accentColor]);
 
   const onWorkspaceReadyRef = useRef(onReady);
   onWorkspaceReadyRef.current = onReady;
@@ -9983,6 +9992,7 @@ function WorkspaceApp({
             activeWorkspaceId={activeWorkspaceId}
             documents={documents}
             currentDocId={currentDocId}
+            workspaceContextByWs={workspaceContextByWs}
             profile={myProfile}
             liveWorkspaces={myLiveWorkspaces}
             liveJottings={myLiveJottings}
@@ -10648,12 +10658,11 @@ export default function App() {
   const publicViewerRoute = React.useMemo<PublicViewerRoute | null>(() => {
     if (typeof window === 'undefined') return null;
     const params = new URLSearchParams(window.location.search);
-    // UNDER PRODUCTION (HIDDEN): Live Workspace, Live Jotting, and Explore Live routes are gated off
+    const liveWorkspaceSlug = (params.get('live-workspace') || '').trim();
+    if (liveWorkspaceSlug) return { kind: 'live-workspace', slug: liveWorkspaceSlug };
+    const liveJottingSlug = (params.get('live-jotting') || '').trim();
+    if (liveJottingSlug) return { kind: 'live-jotting', slug: liveJottingSlug };
     if (LIVE_PUBLISHING_ENABLED) {
-      const liveWorkspaceSlug = (params.get('live-workspace') || '').trim();
-      if (liveWorkspaceSlug) return { kind: 'live-workspace', slug: liveWorkspaceSlug };
-      const liveJottingSlug = (params.get('live-jotting') || '').trim();
-      if (liveJottingSlug) return { kind: 'live-jotting', slug: liveJottingSlug };
       const exploreParam = (params.get('explore') || '').trim().toLowerCase();
       if (exploreParam === 'live') return { kind: 'explore' };
     }
