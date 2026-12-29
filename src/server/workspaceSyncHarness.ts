@@ -1,9 +1,10 @@
+import { stateDirectory } from './stateDirectory';
 import type http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Express, NextFunction, Request, Response } from 'express';
-import rateLimit from 'express-rate-limit';
+import { distributedRateLimit } from "./distributedRateLimit";
 import { WebSocket, WebSocketServer } from 'ws';
 import type { Flashcard, JotDocument, Workspace } from '../types';
 import {
@@ -81,6 +82,7 @@ interface WorkspaceWsPeer {
   clientName: string;
   clientType: string;
   scopes: WorkspaceSyncScope[];
+  tokenId?: string;
   isAlive: boolean;
 }
 
@@ -89,6 +91,7 @@ export interface WorkspaceSyncHarnessOptions {
   requireAuth: (req: WorkspaceSyncRequest, res: Response, next: NextFunction) => void;
   isDeveloperAccount: (email?: string | null) => boolean;
   verifySupabaseJwt?: (token: string) => Promise<WorkspaceSyncAuthUser | null>;
+  hasCloudStorage?: (userId: string) => Promise<boolean>;
 }
 
 const MAX_SEEN_OPS = 400;
@@ -290,13 +293,14 @@ function detectClientLabel(
 }
 
 export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessOptions) {
-  const stateDir = options.stateDir || path.join(process.cwd(), '.jottinglabs-agent', 'workspace-sync');
+  const stateDir = options.stateDir || path.join(stateDirectory('.jottinglabs-agent'), 'workspace-sync');
   const roomsDir = path.join(stateDir, 'rooms');
   const tokensFile = path.join(stateDir, 'tokens.json');
   const ticketSecret =
     (process.env.WORKSPACE_SYNC_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
 
   const rooms = new Map<string, WorkspaceSyncRoom>();
+  const sseTokenIds = new Map<Response, string>();
   let tokensCache: StoredHarnessToken[] | null = null;
 
   const ensureDirs = () => {
@@ -498,6 +502,11 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
     }
   };
 
+  const hasStorageAccess = async (userId: string) => {
+    if (!options.hasCloudStorage) return process.env.NODE_ENV !== 'production';
+    if (process.env.NODE_ENV !== 'production' && userId.startsWith('local-dev')) return true;
+    try { return await options.hasCloudStorage(userId); } catch { return false; }
+  };
   const authenticateUserSession = (req: WorkspaceSyncRequest, res: Response, next: NextFunction) => {
     const hasSupabase = Boolean(
       (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim()
@@ -509,7 +518,12 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
         return next();
       }
     }
-    return options.requireAuth(req, res, next);
+    return options.requireAuth(req, res, () => {
+      void hasStorageAccess(req.authUser?.id || '').then(allowed => {
+        if (!allowed) return res.status(403).json({ error: 'Cloud sync requires a paid plan.' });
+        return next();
+      });
+    });
   };
 
   const resolveHarnessTokenRecord = (rawToken: string): StoredHarnessToken | null => {
@@ -517,15 +531,20 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
     const hashed = hashToken(rawToken);
     const tokens = loadTokens();
     const matched = tokens.find((t) => t.tokenHash === hashed && !t.revokedAt) || null;
-    if (matched) {
-      matched.lastUsedAt = new Date().toISOString();
-      saveTokens(tokens);
-    }
     return matched;
   };
 
+  const noteHarnessTokenUse = (id: string) => {
+    const tokens = loadTokens();
+    const token = tokens.find(t => t.id === id && !t.revokedAt);
+    if (token && (!token.lastUsedAt || Date.now() - Date.parse(token.lastUsedAt) > 60_000)) {
+      token.lastUsedAt = new Date().toISOString();
+      saveTokens(tokens);
+    }
+  };
+
   const requireWorkspaceSyncAccess = (requiredScope: WorkspaceSyncScope) => {
-    return (req: WorkspaceSyncRequest, res: Response, next: NextFunction) => {
+    return async (req: WorkspaceSyncRequest, res: Response, next: NextFunction) => {
       const authHeader = String(req.headers.authorization || '');
       const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const rawHarnessToken =
@@ -539,11 +558,13 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
             error: 'Invalid or revoked workspace.sync harness token.',
           });
         }
+        if (!(await hasStorageAccess(matched.ownerId))) return res.status(403).json({ error: "Cloud sync requires a paid plan." });
         if (!matched.scopes.includes(requiredScope)) {
           return res.status(403).json({
             error: `Harness token lacks required "${requiredScope}" permission.`,
           });
         }
+        noteHarnessTokenUse(matched.id);
         const detected = detectClientLabel(
           req,
           matched.clientType === 'claude-code'
@@ -834,7 +855,7 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
   };
 
   function registerRoutes(app: Express): void {
-    const syncLimiter = rateLimit({
+    const syncLimiter = distributedRateLimit("workspaceSyncHarness:syncLimiter", {
       windowMs: 60 * 1000,
       max: 240,
       standardHeaders: true,
@@ -1009,11 +1030,14 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
         body.clientType === 'claude-code' || body.clientType === 'chatgpt-extension'
           ? body.clientType
           : 'universal';
-      const rawScopes = Array.isArray(body.scopes) ? body.scopes : ['sync:read', 'sync:write'];
+      const rawScopes = body.scopes === undefined ? ['sync:read'] : body.scopes;
+      if (!Array.isArray(rawScopes) || rawScopes.length === 0 || rawScopes.some((scope: unknown) => scope !== 'sync:read' && scope !== 'sync:write')) {
+        return res.status(400).json({ error: 'Choose valid harness token scopes.' });
+      }
       const scopes = rawScopes.filter(
         (s: unknown): s is WorkspaceSyncScope => s === 'sync:read' || s === 'sync:write'
       );
-      const finalScopes: WorkspaceSyncScope[] = scopes.length > 0 ? Array.from(new Set(scopes)) : ['sync:read', 'sync:write'];
+      const finalScopes: WorkspaceSyncScope[] = Array.from(new Set(scopes));
 
       const rawToken = `jl_sync_${crypto.randomBytes(24).toString('hex')}`;
       const record: StoredHarnessToken = {
@@ -1050,6 +1074,11 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
       }
       target.revokedAt = new Date().toISOString();
       saveTokens(tokens);
+      const room = rooms.get(uid);
+      if (room) {
+        for (const peer of room.peers.values()) if (peer.tokenId === target.id) peer.ws.close(1008, 'Token revoked');
+        for (const stream of room.sseClients) if (sseTokenIds.get(stream) === target.id) stream.end();
+      }
       return res.json({ ok: true, id: target.id });
     });
 
@@ -1263,6 +1292,7 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
     app.get('/api/workspace/sync/events', requireWorkspaceSyncAccess('sync:read'), (req: WorkspaceSyncRequest, res: Response) => {
       const ownerId = req.harnessActor?.ownerId || req.authUser?.id || 'local-default';
       const room = getOrCreateRoom(ownerId);
+      if (room.sseClients.size >= 8) return res.status(429).json({ error: 'Too many live streams.' });
 
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1270,6 +1300,7 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
       res.flushHeaders?.();
 
       room.sseClients.add(res);
+      if (req.harnessActor?.tokenId) sseTokenIds.set(res, req.harnessActor.tokenId);
       res.write(
         `event: workspace:ready\ndata: ${JSON.stringify({
           ownerId: room.ownerId,
@@ -1284,9 +1315,10 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
       }, 25_000);
       keepalive.unref?.();
 
-      req.on('close', () => {
+      res.on('close', () => {
         clearInterval(keepalive);
         room.sseClients.delete(res);
+        sseTokenIds.delete(res);
       });
     });
 
@@ -1559,10 +1591,16 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
   }
 
   function attachWebSocket(server: http.Server): WebSocketServer {
-    const wss = new WebSocketServer({ noServer: true });
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024, perMessageDeflate: false });
 
     const heartbeat = setInterval(() => {
       for (const room of rooms.values()) {
+        if (room.peers.size || room.sseClients.size) void hasStorageAccess(room.ownerId).then(allowed => {
+          if (!allowed) {
+            for (const peer of room.peers.values()) peer.ws.close(1008, 'Cloud plan required');
+            for (const stream of room.sseClients) stream.end();
+          }
+        });
         for (const [peerId, peer] of room.peers.entries()) {
           if (!peer.isAlive) {
             room.peers.delete(peerId);
@@ -1597,6 +1635,7 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
           String(params.get('accessToken') || '').trim();
 
         let ownerId: string | null = null;
+        let tokenId: string | undefined;
         let scopes: WorkspaceSyncScope[] = ['sync:read', 'sync:write'];
         let clientName = String(params.get('clientName') || 'JottingLabs Client').slice(0, 80);
         let clientType = String(params.get('clientType') || 'browser').slice(0, 40);
@@ -1609,6 +1648,7 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
             return;
           }
           ownerId = matched.ownerId;
+          tokenId = matched.id;
           scopes = matched.scopes;
           clientType = matched.clientType;
           clientName = params.get('clientName') || matched.label;
@@ -1640,8 +1680,14 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
           }
         }
 
+        if (!ownerId || !(await hasStorageAccess(ownerId)) || !scopes.includes('sync:read') || wss.clients.size >= 256 || (rooms.get(ownerId)?.peers.size || 0) >= 16) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        if (tokenId) noteHarnessTokenUse(tokenId);
         wss.handleUpgrade(req, socket, head, (ws) => {
-          wss.emit('connection', ws, req, { ownerId, scopes, clientName, clientType });
+          wss.emit('connection', ws, req, { ownerId, scopes, clientName, clientType, tokenId });
         });
       } catch {
         socket.destroy();
@@ -1653,7 +1699,7 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
       (
         ws: WebSocket,
         _req: http.IncomingMessage,
-        meta: { ownerId: string; scopes: WorkspaceSyncScope[]; clientName: string; clientType: string }
+        meta: { ownerId: string; scopes: WorkspaceSyncScope[]; clientName: string; clientType: string; tokenId?: string }
       ) => {
         const room = getOrCreateRoom(meta.ownerId);
         const peerId = `wsync-${crypto.randomBytes(4).toString('hex')}`;
@@ -1664,6 +1710,7 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
           clientName: meta.clientName,
           clientType: meta.clientType,
           scopes: meta.scopes,
+          tokenId: meta.tokenId,
           isAlive: true,
         };
         room.peers.set(peerId, peer);
@@ -1683,7 +1730,19 @@ export function createWorkspaceSyncHarnessRuntime(options: WorkspaceSyncHarnessO
           })
         );
 
-        ws.on('message', (rawData) => {
+        let messages = 0, windowStart = Date.now(), lastEntitlementCheck = Date.now();
+        let entitlementCheck: Promise<boolean> | null = null;
+        ws.on('message', async (rawData) => {
+          if (Date.now() - windowStart >= 60_000) { messages = 0; windowStart = Date.now(); }
+          if (++messages > 180) { ws.close(1008, 'Rate limit'); return; }
+          if (Date.now() - lastEntitlementCheck >= 5000) {
+            entitlementCheck ??= hasStorageAccess(meta.ownerId);
+            const allowed = await entitlementCheck;
+            entitlementCheck = null;
+            if (!allowed) { ws.close(1008, 'Cloud plan required'); return; }
+            lastEntitlementCheck = Date.now();
+          }
+          if (ws.readyState !== WebSocket.OPEN) return;
           peer.isAlive = true;
           try {
             const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');

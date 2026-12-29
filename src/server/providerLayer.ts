@@ -1,7 +1,6 @@
+import { fetchPinnedPublicUrl, parsePublicUrl, selectProviderKey } from './publicHttp';
 import { GoogleGenAI } from '@google/genai';
 import { execFile, spawn } from 'node:child_process';
-import net from 'node:net';
-import dns from 'node:dns/promises';
 import type {
   UniversalProviderKind,
   UniversalProviderStatus,
@@ -60,7 +59,7 @@ async function checkBinaryExists(cmd: string): Promise<boolean> {
 
 async function checkLoopbackHttp(url: string, timeoutMs = 1400): Promise<{ ok: boolean; models: string[] }> {
   try {
-    const res = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(url, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return { ok: false, models: [] };
     const json: any = await res.json().catch(() => ({}));
     const models: string[] = [];
@@ -89,10 +88,13 @@ export async function discoverUniversalProviders(options?: {
   hasAnthropicKey?: boolean;
 }): Promise<UniversalProviderStatus[]> {
   const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
-  const ollamaUrl = (options?.ollamaBaseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
-  const localOpenAiUrl = (options?.localOpenAiBaseUrl || 'http://127.0.0.1:1234/v1').replace(/\/+$/, '');
+  const ollamaUrl = process.env.NODE_ENV === 'production' ? '' : assertLoopbackUrl(options?.ollamaBaseUrl || 'http://127.0.0.1:11434');
+  const localOpenAiUrl = process.env.NODE_ENV === 'production' ? '' : assertLoopbackUrl(options?.localOpenAiBaseUrl || 'http://127.0.0.1:1234/v1');
 
-  const [ollamaCheck, localServerCheck, hasCodexCli, hasClaudeCli] = await Promise.all([
+  const hosted = process.env.NODE_ENV === 'production';
+  const [ollamaCheck, localServerCheck, hasCodexCli, hasClaudeCli] = hosted
+    ? [{ ok: false, models: [] as string[] }, { ok: false, models: [] as string[] }, false, false] as const
+    : await Promise.all([
     checkLoopbackHttp(`${ollamaUrl}/api/tags`),
     checkLoopbackHttp(`${localOpenAiUrl}/models`),
     checkBinaryExists('codex'),
@@ -288,44 +290,16 @@ export function pruneConversationToBudget(
   return result;
 }
 
-function isBlockedPrivateIp(ip: string): boolean {
-  const clean = ip.split('%')[0].toLowerCase();
-  if (clean === '::1' || clean === '::') return true;
-  if (net.isIPv4(clean)) {
-    const [a, b] = clean.split('.').map(Number);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a >= 224) return true;
-  }
-  return false;
-}
-
 async function assertSafeRemoteProviderUrl(rawUrl: string): Promise<string> {
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Remote API endpoints must use HTTPS.');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
-    throw new Error('Internal hostnames are blocked for remote API calls.');
-  }
-  if (net.isIP(host)) {
-    if (isBlockedPrivateIp(host)) throw new Error('Private IP targets are blocked.');
-  } else {
-    const resolved = await dns.lookup(host, { all: true });
-    for (const addr of resolved) {
-      if (isBlockedPrivateIp(addr.address)) throw new Error('Private DNS targets are blocked.');
-    }
-  }
-  return parsed.toString();
+  const url = parsePublicUrl(rawUrl);
+  if (url.search) throw new Error('Provider base URL must not contain query parameters.');
+  return url.toString();
 }
 
 function assertLoopbackUrl(rawUrl: string): string {
   const parsed = new URL(rawUrl);
   const host = parsed.hostname.toLowerCase();
-  if (host !== '127.0.0.1' && host !== 'localhost') {
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash || (host !== '127.0.0.1' && host !== 'localhost')) {
     throw new Error('Local provider must bind to localhost or 127.0.0.1.');
   }
   return parsed.toString().replace(/\/+$/, '');
@@ -334,6 +308,9 @@ function assertLoopbackUrl(rawUrl: string): string {
 export async function runUniversalCompletion(
   req: UnifiedCompletionRequest
 ): Promise<UnifiedCompletionResponse> {
+  if (process.env.NODE_ENV === 'production' && ['ollama', 'local-openai', 'chatgpt-codex', 'claude-code'].includes(req.providerId)) {
+    throw new Error('Local providers must run on the user’s device; the hosted server does not execute local CLIs or call loopback services.');
+  }
   const pruned = pruneConversationToBudget(req.messages);
 
   // 1. Google Gemini via modern @google/genai Interactions API
@@ -444,6 +421,7 @@ export async function runUniversalCompletion(
     }
 
     const res = await fetch(`${base}/api/chat`, {
+      redirect: 'error',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -505,6 +483,7 @@ export async function runUniversalCompletion(
     if (req.bridgeUrl && req.bridgeToken) {
       const bridgeBase = assertLoopbackUrl(req.bridgeUrl);
       const bridgeRes = await fetch(`${bridgeBase}/bridge/harness/run`, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -633,12 +612,14 @@ export async function runUniversalCompletion(
       req.providerId === 'local-openai'
         ? assertLoopbackUrl(req.baseUrl || 'http://127.0.0.1:1234/v1')
         : (await assertSafeRemoteProviderUrl(req.baseUrl || 'https://api.openai.com/v1')).replace(/\/+$/, '');
-    const key = (req.apiKey || process.env.OPENAI_API_KEY || '').trim();
+    const key = req.providerId === 'local-openai' ? (req.apiKey || '').trim() : selectProviderKey(base, 'https://api.openai.com', req.apiKey, process.env.OPENAI_API_KEY);
     if (req.providerId === 'openai-api' && !key) {
       throw new Error('OpenAI API key is required for direct OpenAI API requests.');
     }
     const model = req.model || (req.providerId === 'local-openai' ? 'local-model' : 'gpt-4o-mini');
-    const res = await fetch(`${base}/chat/completions`, {
+    const fetchProvider = req.providerId === 'local-openai' ? fetch : fetchPinnedPublicUrl;
+    const res = await fetchProvider(`${base}/chat/completions`, {
+      redirect: 'error',
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -655,12 +636,14 @@ export async function runUniversalCompletion(
       signal: req.signal,
     });
     if (res.status === 429) {
+      await res.body?.cancel().catch(() => {});
       const e: any = new Error('Provider rate/usage limit reached (HTTP 429).');
       e.usageLimitHit = true;
       throw e;
     }
     if (!res.ok) {
-      throw new Error(`Provider returned HTTP ${res.status}: ${(await res.text()).slice(0, 240)}`);
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Provider returned HTTP ${res.status}.`);
     }
     if (req.onDelta && res.body) {
       const reader = res.body.getReader();
@@ -696,13 +679,14 @@ export async function runUniversalCompletion(
 
   // 5. Official Anthropic API (with real SSE streaming)
   const anthropicUrl = (await assertSafeRemoteProviderUrl(req.baseUrl || 'https://api.anthropic.com/v1')).replace(/\/+$/, '');
-  const anthropicKey = (req.apiKey || process.env.ANTHROPIC_API_KEY || '').trim();
+  const anthropicKey = selectProviderKey(anthropicUrl, 'https://api.anthropic.com', req.apiKey, process.env.ANTHROPIC_API_KEY);
   if (!anthropicKey) {
     throw new Error('Anthropic API key is required for direct Anthropic API requests.');
   }
   const anthropicModel = req.model || 'claude-3-7-sonnet-latest';
   const wantStream = Boolean(req.onDelta && !req.jsonSchema);
-  const antRes = await fetch(`${anthropicUrl}/messages`, {
+  const antRes = await fetchPinnedPublicUrl(`${anthropicUrl}/messages`, {
+    redirect: 'error',
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -721,12 +705,14 @@ export async function runUniversalCompletion(
     signal: req.signal,
   });
   if (antRes.status === 429) {
+    await antRes.body?.cancel().catch(() => {});
     const e: any = new Error('Anthropic usage/rate limit reached (HTTP 429).');
     e.usageLimitHit = true;
     throw e;
   }
   if (!antRes.ok) {
-    throw new Error(`Anthropic returned HTTP ${antRes.status}: ${(await antRes.text()).slice(0, 240)}`);
+    await antRes.body?.cancel().catch(() => {});
+    throw new Error(`Anthropic returned HTTP ${antRes.status}.`);
   }
   if (wantStream && antRes.body) {
     const reader = antRes.body.getReader();

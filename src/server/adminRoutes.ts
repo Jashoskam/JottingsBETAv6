@@ -1,6 +1,7 @@
+import { launchSnapshot } from './launchMetrics';
 import express, { Express, NextFunction, Request, Response } from 'express';
 import dns from 'dns/promises';
-import rateLimit from 'express-rate-limit';
+import { distributedRateLimit } from "./distributedRateLimit";
 import { z } from 'zod';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { CmsEntryStatus, PlanTier } from '../types';
@@ -87,6 +88,7 @@ import {
 export interface AdminAuthRequest extends Request {
   authUser?: { id: string; email?: string };
   authToken?: string;
+  cloudPlan?: PlanTier;
 }
 
 export interface RegisterAdminRoutesOptions {
@@ -100,7 +102,7 @@ const SUPABASE_FREE_DB_LIMIT_BYTES = 500 * 1024 * 1024; // 500 MB
 const SUPABASE_FREE_EGRESS_LIMIT_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
 
 const PLAN_DEFAULT_QUOTA_BYTES: Record<PlanTier, number> = {
-  free: 5 * 1024 * 1024,
+  free: 0,
   pro: 15 * 1024 * 1024,
   team: 30 * 1024 * 1024,
   developer: 500 * 1024 * 1024,
@@ -274,12 +276,13 @@ export function createEgressMeteringMiddleware() {
       }
       const headerLen = Number(res.getHeader('content-length') || 0);
       const finalBytes = Math.max(measuredBytes, Number.isFinite(headerLen) ? headerLen : 0);
+      const trackAccount = Boolean(req.cloudPlan && req.cloudPlan !== "free");
       if (finalBytes > 0 || pathname.startsWith('/api/')) {
         recordEgressSample({
           bytes: finalBytes,
           category: classifyRequestEgressCategory(pathname),
-          userId: req.authUser?.id || null,
-          email: req.authUser?.email || null,
+          userId: trackAccount ? req.authUser?.id || null : null,
+          email: trackAccount ? req.authUser?.email || null : null,
         });
       }
 
@@ -288,7 +291,7 @@ export function createEgressMeteringMiddleware() {
         pathname.startsWith('/node_modules') ||
         pathname.startsWith('/src/') ||
         /\.(js|mjs|cjs|css|map|png|jpg|jpeg|webp|svg|ico|woff2?|ttf|eot)$/i.test(pathname);
-      if (!isStaticNoise) {
+      if (!isStaticNoise && trackAccount) {
         const countryHeader =
           (req.headers['cf-ipcountry'] as string | undefined) ||
           (req.headers['x-appengine-country'] as string | undefined) ||
@@ -748,7 +751,7 @@ async function notifyAdminsOfFeedbackReport(report: {
 export function registerAdminRoutes(app: Express, options: RegisterAdminRoutesOptions): void {
   const { requireAuth, isAdminAccount, getSupabaseServerClient, hasSupabaseServiceRole } = options;
 
-  const pinRateLimiter = rateLimit({
+  const pinRateLimiter = distributedRateLimit("adminRoutes:pinRateLimiter", {
     windowMs: 10 * 60 * 1000,
     max: 15,
     standardHeaders: true,
@@ -794,7 +797,7 @@ export function registerAdminRoutes(app: Express, options: RegisterAdminRoutesOp
   });
 
   // 1B. Public Bug Report & User Feedback Intake (Ctrl+Shift+Alt+R screenshot reporter)
-  const feedbackRateLimiter = rateLimit({
+  const feedbackRateLimiter = distributedRateLimit("adminRoutes:feedbackRateLimiter", {
     windowMs: 15 * 60 * 1000,
     max: 12,
     standardHeaders: true,
@@ -1311,6 +1314,7 @@ export function registerAdminRoutes(app: Express, options: RegisterAdminRoutesOp
       const disabledFlagsCount = Object.values(state.featureFlags).filter((v) => !v).length;
 
       const payload: AdminOverviewPayload = {
+        launch: launchSnapshot(),
         kpis: {
           totalUsers: aggregated.users.length,
           activeUsers24h,

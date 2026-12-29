@@ -1,3 +1,4 @@
+import { isHostedStudioOwner } from './productionRuntime';
 import type { Express, Request, Response, NextFunction } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -91,6 +92,9 @@ export function registerStudioRoutes(app: Express, options: RegisterStudioRoutes
           error: 'JottingLabs Studio is restricted to authorized developers (Out of Bounds).',
           code: 'JOTTINGLABS_OUT_OF_BOUNDS',
         });
+      }
+      if (!isHostedStudioOwner(req.authUser?.id)) {
+        return res.status(403).json({ error: 'Hosted Studio is restricted to its designated workspace owner.', code: 'STUDIO_OWNER_REQUIRED' });
       }
       return next();
     });
@@ -1039,6 +1043,9 @@ export function registerStudioRoutes(app: Express, options: RegisterStudioRoutes
     stderr: string;
     extractedParams?: Record<string, unknown>;
   }> {
+    if (process.env.NODE_ENV === 'production') {
+      return { ok: false, stdout: '', stderr: 'Hosted Python execution is disabled. Run Blender through your paired Local Bridge.' };
+    }
     const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'jl-bpy-'));
     try {
       const runnerPath = path.join(tmpDir, 'eval_scene.py');

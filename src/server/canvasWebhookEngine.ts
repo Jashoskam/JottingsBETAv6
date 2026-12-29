@@ -1,5 +1,5 @@
+import { fetchPinnedPublicUrl, resolvePublicEndpoint, parsePublicUrl } from './publicHttp';
 import crypto from 'crypto';
-import dns from 'dns/promises';
 import net from 'net';
 import type {
   CanvasWebhookDeliveryLogItem,
@@ -36,23 +36,6 @@ export interface WebhookDestinationCheckResult {
   resolvedIps?: string[];
   reason?: string;
 }
-
-const BLOCKED_HOSTNAMES = new Set([
-  'localhost',
-  'localhost.localdomain',
-  'ip6-localhost',
-  'ip6-loopback',
-  'metadata.google.internal',
-  'metadata',
-]);
-
-const BLOCKED_HOSTNAME_SUFFIXES = [
-  '.localhost',
-  '.local',
-  '.internal',
-  '.localdomain',
-  '.home.arpa',
-];
 
 function ipv4ToInt(ip: string): number | null {
   const parts = ip.split('.');
@@ -150,82 +133,13 @@ export async function validateWebhookDestinationUrl(
   rawUrl: string,
   options: { skipDnsLookup?: boolean } = {}
 ): Promise<WebhookDestinationCheckResult> {
-  const trimmed = String(rawUrl || '').trim();
-  if (!trimmed || trimmed.length > 2048) {
-    return { valid: false, reason: 'Provide a valid HTTPS webhook endpoint URL.' };
-  }
-
-  let parsed: URL;
   try {
-    parsed = new URL(trimmed);
-  } catch {
-    return { valid: false, reason: 'Webhook URL is not a valid URL.' };
-  }
-
-  if (parsed.protocol !== 'https:') {
-    return { valid: false, reason: 'Webhook endpoints must use HTTPS (https://).' };
-  }
-
-  if (parsed.username || parsed.password) {
-    return { valid: false, reason: 'Webhook URLs must not contain embedded username or password credentials.' };
-  }
-
-  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
-  if (!hostname) {
-    return { valid: false, reason: 'Webhook URL must include a valid public hostname.' };
-  }
-
-  if (
-    BLOCKED_HOSTNAMES.has(hostname) ||
-    BLOCKED_HOSTNAME_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
-  ) {
-    return { valid: false, reason: 'Webhook endpoints cannot target localhost or internal hostnames.' };
-  }
-
-  const unbracketedHost = hostname.replace(/^\[|\]$/g, '');
-  if (net.isIP(unbracketedHost)) {
-    if (isBlockedIpAddress(unbracketedHost)) {
-      return { valid: false, reason: 'Webhook endpoints cannot target private, loopback, or link-local IP addresses.' };
-    }
-    return { valid: true, normalizedUrl: parsed.toString(), resolvedIps: [unbracketedHost] };
-  }
-
-  if (!hostname.includes('.')) {
-    return { valid: false, reason: 'Webhook hostname must be a fully qualified public domain.' };
-  }
-
-  if (options.skipDnsLookup) {
-    return { valid: true, normalizedUrl: parsed.toString(), resolvedIps: [] };
-  }
-
-  try {
-    const records = await Promise.race([
-      dns.lookup(hostname, { all: true }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('DNS lookup timed out')), 3500)
-      ),
-    ]);
-
-    if (!Array.isArray(records) || records.length === 0) {
-      return { valid: false, reason: `Could not resolve hostname "${hostname}".` };
-    }
-
-    const ips = records.map((r) => r.address);
-    for (const ip of ips) {
-      if (isBlockedIpAddress(ip)) {
-        return {
-          valid: false,
-          reason: `Webhook hostname "${hostname}" resolved to a restricted internal IP address.`,
-        };
-      }
-    }
-
-    return { valid: true, normalizedUrl: parsed.toString(), resolvedIps: ips };
-  } catch (err: any) {
-    return {
-      valid: false,
-      reason: `DNS verification failed for "${hostname}": ${err?.message || 'unresolved host'}.`,
-    };
+    const url = parsePublicUrl(String(rawUrl || '').trim());
+    if (options.skipDnsLookup) return { valid: true, normalizedUrl: url.toString(), resolvedIps: [] };
+    const result = await resolvePublicEndpoint(url);
+    return { valid: true, normalizedUrl: result.url.toString(), resolvedIps: result.addresses };
+  } catch (error) {
+    return { valid: false, reason: error instanceof Error ? error.message : 'Destination blocked.' };
   }
 }
 
@@ -348,7 +262,8 @@ export async function deliverWebhookPayload(params: {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const resp = await fetch(urlCheck.normalizedUrl, {
+    const resp = await fetchPinnedPublicUrl(urlCheck.normalizedUrl, {
+      maxBytes: 64 * 1024,
       method: 'POST',
       redirect: 'manual',
       signal: controller.signal,
@@ -365,6 +280,7 @@ export async function deliverWebhookPayload(params: {
 
     const latencyMs = Math.max(1, Date.now() - startMs);
     if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
       return {
         id: deliveryId,
         ownerId: webhook.ownerId,
@@ -384,8 +300,8 @@ export async function deliverWebhookPayload(params: {
 
     let responsePreview = '';
     try {
-      const text = await resp.text();
-      responsePreview = text.slice(0, 240).trim();
+      if (!resp.ok) responsePreview = `HTTP ${resp.status}`;
+      await resp.body?.cancel();
     } catch {
       // Ignore unreadable body
     }

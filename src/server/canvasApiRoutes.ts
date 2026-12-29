@@ -1,8 +1,9 @@
+import { stateDirectory } from './stateDirectory';
 import express, { Express, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import rateLimit from 'express-rate-limit';
+import { distributedRateLimit } from "./distributedRateLimit";
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { ContentBlock, PlanTier } from '../types';
 import {
@@ -86,9 +87,10 @@ interface RegisterCanvasApiOptions {
   requireAuth: (req: CanvasAuthRequest, res: Response, next: NextFunction) => void;
   isDeveloperAccount: (email?: string | null) => boolean;
   getSupabaseServerClient: (userJwt?: string) => SupabaseClient | null;
+  hasCloudStorage?: (userId: string) => Promise<boolean>;
 }
 
-const STORE_DIR = path.join(process.cwd(), '.jottinglabs-canvas-api');
+const STORE_DIR = stateDirectory('.jottinglabs-canvas-api');
 const STORE_FILE = path.join(STORE_DIR, 'store.json');
 
 // Ephemeral fallback secret if CANVAS_EMBED_SECRET env var is not provided (never hardcoded)
@@ -402,17 +404,6 @@ async function resolveUserPlanTier(
   const supa = options.getSupabaseServerClient(req.authToken);
   if (supa && req.authUser?.id) {
     try {
-      const { data: appState } = await supa
-        .from('user_app_state')
-        .select('user_plan')
-        .eq('user_id', req.authUser.id)
-        .maybeSingle();
-      const rawPlan = String(appState?.user_plan || '').toLowerCase();
-      if (rawPlan === 'developer' || rawPlan === 'team' || rawPlan === 'pro' || rawPlan === 'free') {
-        return rawPlan as PlanTier;
-      }
-    } catch {}
-    try {
       const { data: profile } = await supa
         .from('profiles')
         .select('plan_tier')
@@ -718,7 +709,7 @@ export declare function mountJottingCanvas(
 export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApiOptions): void {
   const { requireAuth } = options;
 
-  const canvasApiLimiter = rateLimit({
+  const canvasApiLimiter = distributedRateLimit("canvasApiRoutes:canvasApiLimiter", {
     windowMs: 60 * 1000,
     max: 180,
     standardHeaders: true,
@@ -819,13 +810,13 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
   });
 
   // Helper: authenticate external Canvas API requests with Bearer `jl_canvas_...` key + origin + quota guard
-  function authenticateCanvasApiKey(
+  async function authenticateCanvasApiKey(
     req: Request,
     res: Response,
     requiredScope: CanvasApiScope,
     widget: CanvasWidgetType | 'system' = 'system',
     isSessionCreate = false
-  ): StoredCanvasApiKey | null {
+  ): Promise<StoredCanvasApiKey | null> {
     const startMs = Date.now();
     const authHeader = String(req.headers.authorization || '');
     const rawKey = authHeader.startsWith('Bearer ')
@@ -837,14 +828,24 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
       return null;
     }
 
-    const store = loadStore();
+    let store = loadStore();
     const keyHash = hashSecret(rawKey);
-    const matched = store.apiKeys.find((k) => k.keyHash === keyHash && k.isActive && !k.revokedAt);
+    let matched = store.apiKeys.find((k) => k.keyHash === keyHash && k.isActive && !k.revokedAt);
     if (!matched) {
       res.status(401).json({ error: 'Canvas API key is invalid or has been revoked.' });
       return null;
     }
 
+    try {
+      if (options.hasCloudStorage ? !(await options.hasCloudStorage(matched.ownerId)) : process.env.NODE_ENV === 'production') {
+        res.status(403).json({ error: 'Cloud plan required.' }); return null;
+      }
+    } catch { res.status(503).json({ error: 'Entitlement unavailable.' }); return null; }
+    // The entitlement lookup yields to other requests. Reload file-backed state
+    // before updating usage so a concurrent revocation or write is not lost.
+    store = loadStore();
+    matched = store.apiKeys.find(k => k.keyHash === keyHash && k.isActive && !k.revokedAt);
+    if (!matched) { res.status(401).json({ error: 'Canvas key revoked.' }); return null; }
     const quota = getQuotaSpecForPlan(matched.planTier);
     if (!quota.eligible) {
       res.status(403).json({ error: 'Canvas API requires a Pro, Team, or Developer plan.' });
@@ -932,13 +933,13 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
   });
 
   // Mint short-lived signed Embed Session Token
-  app.post('/api/v1/canvas/sessions', canvasApiLimiter, (req: Request, res: Response) => {
+  app.post('/api/v1/canvas/sessions', canvasApiLimiter, async (req: Request, res: Response) => {
     const body = req.body || {};
     const widget: CanvasWidgetType = VALID_CANVAS_WIDGETS.includes(body.widget)
       ? body.widget
       : 'canvas';
     const requiredScope: CanvasApiScope = widget === 'canvas' ? 'canvas:embed' : 'widgets:render';
-    const apiKey = authenticateCanvasApiKey(req, res, requiredScope, widget, true);
+    const apiKey = await authenticateCanvasApiKey(req, res, requiredScope, widget, true);
     if (!apiKey) return;
 
     if (apiKey.allowedWidgets.length > 0 && !apiKey.allowedWidgets.includes(widget)) {
@@ -1028,7 +1029,7 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
   });
 
   // Verify Embed Session Token inside iframe host
-  app.post('/api/v1/canvas/sessions/verify', canvasApiLimiter, (req: Request, res: Response) => {
+  app.post('/api/v1/canvas/sessions/verify', canvasApiLimiter, async (req: Request, res: Response) => {
     const token = String(req.body?.token || '').trim();
     const verified = verifyEmbedSessionToken(token);
     if (!verified) {
@@ -1036,6 +1037,9 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
       return;
     }
 
+    try {
+      if (options.hasCloudStorage ? !(await options.hasCloudStorage(verified.uid)) : process.env.NODE_ENV === 'production') return res.status(403).json({ error: 'Cloud plan required.' });
+    } catch { return res.status(503).json({ error: 'Entitlement unavailable.' }); }
     const store = loadStore();
     const session = store.sessions.find((s) => s.sessionId === verified.sid && s.ownerId === verified.uid);
     if (!session) {
@@ -1071,8 +1075,8 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
   });
 
   // Canvas Document REST CRUD
-  app.get('/api/v1/canvas/documents', canvasApiLimiter, (req: Request, res: Response) => {
-    const apiKey = authenticateCanvasApiKey(req, res, 'canvas:read', 'canvas');
+  app.get('/api/v1/canvas/documents', canvasApiLimiter, async (req: Request, res: Response) => {
+    const apiKey = await authenticateCanvasApiKey(req, res, 'canvas:read', 'canvas');
     if (!apiKey) return;
     const store = loadStore();
     const docs = store.documents
@@ -1081,8 +1085,8 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
     res.json({ data: docs.map(({ ownerId: _o, ...rest }) => rest) });
   });
 
-  app.post('/api/v1/canvas/documents', canvasApiLimiter, (req: Request, res: Response) => {
-    const apiKey = authenticateCanvasApiKey(req, res, 'canvas:write', 'canvas');
+  app.post('/api/v1/canvas/documents', canvasApiLimiter, async (req: Request, res: Response) => {
+    const apiKey = await authenticateCanvasApiKey(req, res, 'canvas:write', 'canvas');
     if (!apiKey) return;
     const title = String(req.body?.title || 'Untitled Canvas Document').trim().slice(0, 200);
     const blocks = sanitizeIncomingBlocks(req.body?.blocks);
@@ -1109,8 +1113,8 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
     res.status(201).json({ data: safeDoc });
   });
 
-  app.get('/api/v1/canvas/documents/:docId', canvasApiLimiter, (req: Request, res: Response) => {
-    const apiKey = authenticateCanvasApiKey(req, res, 'canvas:read', 'canvas');
+  app.get('/api/v1/canvas/documents/:docId', canvasApiLimiter, async (req: Request, res: Response) => {
+    const apiKey = await authenticateCanvasApiKey(req, res, 'canvas:read', 'canvas');
     if (!apiKey) return;
     const store = loadStore();
     const doc = store.documents.find((d) => d.id === req.params.docId && d.ownerId === apiKey.ownerId);
@@ -1122,8 +1126,8 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
     res.json({ data: safeDoc });
   });
 
-  app.put('/api/v1/canvas/documents/:docId', canvasApiLimiter, (req: Request, res: Response) => {
-    const apiKey = authenticateCanvasApiKey(req, res, 'canvas:write', 'canvas');
+  app.put('/api/v1/canvas/documents/:docId', canvasApiLimiter, async (req: Request, res: Response) => {
+    const apiKey = await authenticateCanvasApiKey(req, res, 'canvas:write', 'canvas');
     if (!apiKey) return;
     const store = loadStore();
     const idx = store.documents.findIndex((d) => d.id === req.params.docId && d.ownerId === apiKey.ownerId);
@@ -1155,8 +1159,8 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
     res.json({ data: safeDoc });
   });
 
-  app.delete('/api/v1/canvas/documents/:docId', canvasApiLimiter, (req: Request, res: Response) => {
-    const apiKey = authenticateCanvasApiKey(req, res, 'canvas:write', 'canvas');
+  app.delete('/api/v1/canvas/documents/:docId', canvasApiLimiter, async (req: Request, res: Response) => {
+    const apiKey = await authenticateCanvasApiKey(req, res, 'canvas:write', 'canvas');
     if (!apiKey) return;
     const store = loadStore();
     const idx = store.documents.findIndex((d) => d.id === req.params.docId && d.ownerId === apiKey.ownerId);
@@ -1177,8 +1181,8 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
   });
 
   // External Canvas API v1 Real-Time Webhook Subscriptions
-  app.get('/api/v1/canvas/webhooks', canvasApiLimiter, (req: Request, res: Response) => {
-    const apiKey = authenticateCanvasApiKey(req, res, 'canvas:read', 'system');
+  app.get('/api/v1/canvas/webhooks', canvasApiLimiter, async (req: Request, res: Response) => {
+    const apiKey = await authenticateCanvasApiKey(req, res, 'canvas:read', 'system');
     if (!apiKey) return;
     const store = loadStore();
     const hooks = store.webhooks
@@ -1189,7 +1193,7 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
   });
 
   app.post('/api/v1/canvas/webhooks', canvasApiLimiter, async (req: Request, res: Response) => {
-    const apiKey = authenticateCanvasApiKey(req, res, 'canvas:write', 'system');
+    const apiKey = await authenticateCanvasApiKey(req, res, 'canvas:write', 'system');
     if (!apiKey) return;
     const store = loadStore();
     const maxHooks = getMaxWebhooksForPlan(apiKey.planTier);
@@ -1260,8 +1264,8 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
     });
   });
 
-  app.delete('/api/v1/canvas/webhooks/:webhookId', canvasApiLimiter, (req: Request, res: Response) => {
-    const apiKey = authenticateCanvasApiKey(req, res, 'canvas:write', 'system');
+  app.delete('/api/v1/canvas/webhooks/:webhookId', canvasApiLimiter, async (req: Request, res: Response) => {
+    const apiKey = await authenticateCanvasApiKey(req, res, 'canvas:write', 'system');
     if (!apiKey) return;
     const store = loadStore();
     const idx = store.webhooks.findIndex(
@@ -1798,7 +1802,7 @@ export function registerCanvasApiRoutes(app: Express, options: RegisterCanvasApi
   // REAL-TIME WEBHOOK SUBSCRIPTIONS & DELIVERY TELEMETRY (/api/developer/webhooks*)
   // =========================================================================
 
-  const webhookActionLimiter = rateLimit({
+  const webhookActionLimiter = distributedRateLimit("canvasApiRoutes:webhookActionLimiter", {
     windowMs: 60 * 1000,
     max: 60,
     standardHeaders: true,

@@ -1,3 +1,4 @@
+import { isHostedStudioOwner } from './productionRuntime';
 import type http from 'node:http';
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -137,7 +138,7 @@ export function attachStudioCollabWebSocket(
   server: http.Server,
   options?: AttachStudioCollabWsOptions
 ): WebSocketServer {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
 
   const broadcastPresence = (projectId: string) => {
     const room = activeRooms.get(projectId);
@@ -209,12 +210,18 @@ export function attachStudioCollabWebSocket(
         return;
       }
 
-      if (!options.isDeveloperAccount(verifiedUser.email)) {
+      if (!options.isDeveloperAccount(verifiedUser.email) || !isHostedStudioOwner(verifiedUser.id)) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
       }
 
+      const projectId = reqUrl.searchParams.get('projectId') || '';
+      if (process.env.NODE_ENV === 'production' && (!projectId || !getStudioProjectById(projectId) || wss.clients.size >= 32)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req, reqUrl, verifiedUser.email || '');
       });
@@ -230,7 +237,7 @@ export function attachStudioCollabWebSocket(
     const userEmail = (verifiedEmail || '').slice(0, 120);
     const rawRole = params.get('role');
     const role: PeerClient['role'] =
-      rawRole === 'viewer' ? 'viewer' : rawRole === 'editor' ? 'editor' : 'owner';
+      process.env.NODE_ENV === 'production' ? 'owner' : rawRole === 'viewer' ? 'viewer' : rawRole === 'editor' ? 'editor' : 'owner';
 
     const peerId = `peer-${crypto.randomBytes(4).toString('hex')}`;
     const room = getOrCreateRoom(projectId);

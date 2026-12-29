@@ -1,8 +1,9 @@
+import { fetchPinnedPublicUrl, parsePublicUrl } from './publicHttp';
+import { readBoundedJson } from './productionRuntime';
+import { stateDirectory } from './stateDirectory';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import net from 'node:net';
-import dns from 'node:dns/promises';
 import { execFile } from 'node:child_process';
 import { GoogleGenAI } from '@google/genai';
 import type {
@@ -18,12 +19,12 @@ import type {
 import { validateProjectAgainstBrandKit } from '../lib/agent/brandValidator';
 import { runUniversalCompletion, type UnifiedCompletionRequest } from './providerLayer';
 
-const AGENT_STORE_DIR = path.join(process.cwd(), '.jottinglabs-agent');
+const AGENT_STORE_DIR = stateDirectory('.jottinglabs-agent');
 const MCP_CONFIG_FILE = path.join(AGENT_STORE_DIR, 'mcp-servers.json');
 const AUDIT_LOG_FILE = path.join(AGENT_STORE_DIR, 'audit.jsonl');
 
 function ensureAgentStoreDir() {
-  fs.mkdirSync(AGENT_STORE_DIR, { recursive: true });
+  fs.mkdirSync(AGENT_STORE_DIR, { recursive: true, mode: 0o700 });
 }
 
 export function appendToolAuditLog(entry: Omit<PermissionAuditEntry, 'id' | 'timestamp'>): PermissionAuditEntry {
@@ -34,7 +35,7 @@ export function appendToolAuditLog(entry: Omit<PermissionAuditEntry, 'id' | 'tim
     ...entry,
   };
   try {
-    fs.appendFileSync(AUDIT_LOG_FILE, JSON.stringify(full) + '\n', 'utf8');
+    fs.appendFileSync(AUDIT_LOG_FILE, JSON.stringify(full) + '\n', { encoding: 'utf8', mode: 0o600 });
   } catch {
     // non-fatal disk log error
   }
@@ -92,41 +93,13 @@ export function loadMcpServers(): McpServerConfig[] {
 function saveMcpServers(list: McpServerConfig[]): void {
   ensureAgentStoreDir();
   mcpServersCache = list;
-  fs.writeFileSync(MCP_CONFIG_FILE, JSON.stringify(list, null, 2), 'utf8');
-}
-
-function isBlockedPrivateIp(ip: string): boolean {
-  const clean = ip.split('%')[0].toLowerCase();
-  if (clean === '::1' || clean === '::') return true;
-  if (net.isIPv4(clean)) {
-    const [a, b] = clean.split('.').map(Number);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a >= 224) return true;
-  }
-  return false;
+  const temp = MCP_CONFIG_FILE + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify(list, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(temp, MCP_CONFIG_FILE);
 }
 
 async function validateSafeMcpHttpEndpoint(rawUrl: string): Promise<string> {
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Remote MCP HTTP servers must use HTTPS.');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
-    throw new Error('Use Local Bridge stdio transport for local MCP processes.');
-  }
-  if (net.isIP(host)) {
-    if (isBlockedPrivateIp(host)) throw new Error('Private IP blocked for MCP endpoint.');
-  } else {
-    const addrs = await dns.lookup(host, { all: true });
-    for (const a of addrs) {
-      if (isBlockedPrivateIp(a.address)) throw new Error('Private DNS target blocked for MCP endpoint.');
-    }
-  }
-  return parsed.toString();
+  return parsePublicUrl(rawUrl).toString();
 }
 
 const mcpDiscoveredToolsMap = new Map<string, ToolDescriptor[]>();
@@ -139,7 +112,6 @@ export async function registerAndDiscoverMcpServer(input: {
   bridgeUrl?: string;
   bridgeToken?: string;
 }): Promise<McpServerConfig> {
-  const servers = loadMcpServers();
   const id = `mcp-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const server: McpServerConfig = {
     id,
@@ -155,18 +127,21 @@ export async function registerAndDiscoverMcpServer(input: {
   if (server.transport === 'http') {
     try {
       const safeUrl = await validateSafeMcpHttpEndpoint(server.endpointOrCommand);
-      const rpcRes = await fetch(safeUrl, {
+      const rpcRes = await fetchPinnedPublicUrl(safeUrl, {
+        maxBytes: 2 * 1024 * 1024, redirect: 'error',
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
         signal: AbortSignal.timeout(8000),
       });
       if (!rpcRes.ok) {
+        await rpcRes.body?.cancel().catch(() => {});
         server.status = 'error';
         server.error = `HTTP ${rpcRes.status} from MCP server`;
       } else {
-        const json: any = await rpcRes.json().catch(() => ({}));
-        const toolsList = Array.isArray(json?.result?.tools) ? json.result.tools : [];
+        const json: any = await readBoundedJson(rpcRes, 2 * 1024 * 1024);
+        if (json?.error || !Array.isArray(json?.result?.tools)) throw new Error('MCP tools/list did not return a valid tool list.');
+        const toolsList = json.result.tools.slice(0, 200);
         const descriptors: ToolDescriptor[] = toolsList.map((t: any) => ({
           id: `mcp.${server.id}.${String(t.name || 'tool')}`,
           name: String(t.name || 'MCP Tool'),
@@ -229,7 +204,7 @@ export async function registerAndDiscoverMcpServer(input: {
     }
   }
 
-  saveMcpServers([...servers, server]);
+  saveMcpServers([...loadMcpServers(), server]);
   return server;
 }
 
@@ -249,7 +224,7 @@ export function deleteMcpServer(serverId: string): boolean {
 export function assertSafeLoopbackBridgeUrl(rawUrl: string): string {
   const parsed = new URL(rawUrl.trim());
   const host = parsed.hostname.toLowerCase();
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || (host !== '127.0.0.1' && host !== 'localhost')) {
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/' || (host !== '127.0.0.1' && host !== 'localhost')) {
     throw new Error('Local Bridge URL must target 127.0.0.1 or localhost.');
   }
   return parsed.toString().replace(/\/+$/, '');
@@ -262,9 +237,11 @@ export async function callLocalBridge(
   body?: Record<string, unknown>,
   timeoutMs = 30000
 ): Promise<any> {
+  if (process.env.NODE_ENV === 'production') throw new Error('Local Bridge must be called from the user’s device, not the hosted server.');
   const base = assertSafeLoopbackBridgeUrl(bridgeUrl);
   const res = await fetch(`${base}${routePath}`, {
     method: body ? 'POST' : 'GET',
+    redirect: 'error',
     headers: {
       'Content-Type': 'application/json',
       'X-JottingLabs-Bridge-Token': bridgeToken,
@@ -1310,7 +1287,8 @@ export async function executeRegisteredTool(
     }
     if (server.transport === 'http') {
       const safeUrl = await validateSafeMcpHttpEndpoint(server.endpointOrCommand);
-      const rpcRes = await fetch(safeUrl, {
+      const rpcRes = await fetchPinnedPublicUrl(safeUrl, {
+        maxBytes: 2 * 1024 * 1024, redirect: 'error',
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1321,8 +1299,8 @@ export async function executeRegisteredTool(
         }),
         signal: AbortSignal.timeout(30000),
       });
-      const json: any = await rpcRes.json().catch(() => ({}));
-      if (!rpcRes.ok || json?.error) {
+      const json: any = await readBoundedJson(rpcRes, 2 * 1024 * 1024);
+      if (!rpcRes.ok || json?.error || !Object.prototype.hasOwnProperty.call(json || {}, 'result') || json?.result?.isError === true) {
         return {
           ok: false,
           output: {},

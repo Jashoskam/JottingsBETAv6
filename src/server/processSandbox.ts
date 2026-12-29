@@ -1,4 +1,5 @@
 import fs from "fs";
+import { getRunnerWorker } from "./productionRuntime";
 import os from "os";
 import path from "path";
 import { spawnSync } from "child_process";
@@ -79,7 +80,7 @@ export function detectSandboxCapabilities(): SandboxCapabilities {
   if (cachedCapabilities) {
     return {
       ...cachedCapabilities,
-      remoteSandboxConfigured: Boolean((process.env.CODE_RUNNER_SANDBOX_URL || "").trim()),
+      remoteSandboxConfigured: Boolean(getRunnerWorker()),
     };
   }
 
@@ -132,7 +133,7 @@ export function detectSandboxCapabilities(): SandboxCapabilities {
     setprivPath,
     networkNamespaceIsolation,
     privilegeDropIsolation,
-    remoteSandboxConfigured: Boolean((process.env.CODE_RUNNER_SANDBOX_URL || "").trim()),
+    remoteSandboxConfigured: Boolean(getRunnerWorker()),
     sandboxUid: SANDBOX_NOBODY_UID,
     sandboxGid: SANDBOX_NOBODY_GID,
   };
@@ -270,6 +271,8 @@ export function hardenServerSecretPermissions(rootDir: string = process.cwd()): 
     ".jottinglabs-admin",
     ".jottinglabs-canvas-api",
     ".jottinglabs-cms",
+    ".jottinglabs-agent",
+    ".jottinglabs-profiles",
   ];
   for (const relDir of privateDirs) {
     const absDir = path.join(rootDir, relDir);

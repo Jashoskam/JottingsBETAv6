@@ -1,3 +1,4 @@
+import { stateDirectory } from './stateDirectory';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,7 +15,7 @@ import type {
 import { runUniversalCompletion } from './providerLayer';
 import { executeRegisteredTool, listAllRegisteredTools, wrapUntrustedToolOutput } from './toolRegistry';
 
-const AGENT_STORE_DIR = path.join(process.cwd(), '.jottinglabs-agent');
+const AGENT_STORE_DIR = stateDirectory('.jottinglabs-agent');
 const RUNS_FILE = path.join(AGENT_STORE_DIR, 'runs.json');
 
 interface RuntimeRunControls {
@@ -33,7 +34,7 @@ class AgentOrchestrator extends EventEmitter {
     if (this.loaded) return;
     this.loaded = true;
     try {
-      fs.mkdirSync(AGENT_STORE_DIR, { recursive: true });
+      fs.mkdirSync(AGENT_STORE_DIR, { recursive: true, mode: 0o700 });
       if (fs.existsSync(RUNS_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(RUNS_FILE, 'utf8'));
         if (Array.isArray(parsed)) {
@@ -57,9 +58,11 @@ class AgentOrchestrator extends EventEmitter {
 
   private persist() {
     try {
-      fs.mkdirSync(AGENT_STORE_DIR, { recursive: true });
+      fs.mkdirSync(AGENT_STORE_DIR, { recursive: true, mode: 0o700 });
       const list = Array.from(this.runs.values()).slice(-60);
-      fs.writeFileSync(RUNS_FILE, JSON.stringify(list, null, 2), 'utf8');
+      const temp = RUNS_FILE + '.tmp';
+      fs.writeFileSync(temp, JSON.stringify(list, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(temp, RUNS_FILE);
     } catch {
       // ignore disk write issue
     }

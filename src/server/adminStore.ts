@@ -1,3 +1,4 @@
+import { stateDirectory } from './stateDirectory';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -227,7 +228,7 @@ export interface AdminPersistedState {
   updatedAt: string;
 }
 
-const ADMIN_STORE_DIR = path.join(process.cwd(), '.jottinglabs-admin');
+const ADMIN_STORE_DIR = stateDirectory('.jottinglabs-admin');
 const ADMIN_STORE_FILE = path.join(ADMIN_STORE_DIR, 'store.json');
 const ADMIN_FEEDBACK_FILE = path.join(ADMIN_STORE_DIR, 'feedback.json');
 const MAX_STORED_FEEDBACK_REPORTS = 250;

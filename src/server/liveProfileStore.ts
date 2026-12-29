@@ -1,3 +1,4 @@
+import { stateDirectory } from './stateDirectory';
 import fs from 'fs';
 import path from 'path';
 
@@ -182,7 +183,7 @@ interface LiveProfilesPersistedState {
   updatedAt: string;
 }
 
-const STORE_DIR = path.join(process.cwd(), '.jottinglabs-profiles');
+const STORE_DIR = stateDirectory('.jottinglabs-profiles');
 const STORE_FILE = path.join(STORE_DIR, 'store.json');
 
 const RESERVED_HANDLES = new Set([
@@ -276,10 +277,10 @@ function persistState(state: LiveProfilesPersistedState): void {
   cachedState = state;
   try {
     if (!fs.existsSync(STORE_DIR)) {
-      fs.mkdirSync(STORE_DIR, { recursive: true });
+      fs.mkdirSync(STORE_DIR, { recursive: true, mode: 0o700 });
     }
     const tmpFile = `${STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf8');
+    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpFile, STORE_FILE);
   } catch (err) {
     console.error('[LiveProfilesStore] Failed to persist store:', err);
@@ -1193,13 +1194,30 @@ export function getLiveJottingBySlug(
   };
 }
 
-export function getPublicLiveFeed(): {
+// Owner IDs are used internally for entitlement checks, never returned in public payloads.
+export function getLiveContentOwner(kind: 'profile' | 'workspace' | 'jotting', identifier: string): string | null {
+  const state = loadState();
+  if (kind === 'profile') return findUserIdByHandle(state, sanitizeHandleCandidate(identifier));
+  const slug = sanitizeSlugCandidate(identifier, kind);
+  const records = kind === 'workspace' ? state.liveWorkspaces : state.liveJottings;
+  return (records[slug] || records[identifier.trim().toLowerCase()])?.ownerId || null;
+}
+export function getPublicFeedCandidateOwners(): string[] {
+  const state = loadState();
+  return [...new Set([
+    ...Object.values(state.liveWorkspaces).sort((a,b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0,40).map(x => x.ownerId),
+    ...Object.values(state.liveJottings).sort((a,b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0,40).map(x => x.ownerId),
+    ...Object.values(state.profiles).sort((a,b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0,30).map(x => x.userId),
+  ])];
+}
+export function getPublicLiveFeed(allowedOwners?: Set<string>): {
   liveWorkspaces: Array<Omit<LiveWorkspaceRecord, 'ownerId' | 'documents'> & { docTitles: string[] }>;
   liveJottings: Array<Omit<LiveJottingRecord, 'ownerId' | 'blocks'> & { blockCount: number }>;
   profiles: PublicUserProfileRecord[];
 } {
   const state = loadState();
   const liveWorkspaces = Object.values(state.liveWorkspaces)
+    .filter(w => !allowedOwners || allowedOwners.has(w.ownerId))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 40)
     .map(({ ownerId: _o, documents, ...rest }) => ({
@@ -1208,6 +1226,7 @@ export function getPublicLiveFeed(): {
     }));
 
   const liveJottings = Object.values(state.liveJottings)
+    .filter(w => !allowedOwners || allowedOwners.has(w.ownerId))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 40)
     .map(({ ownerId: _o, blocks, ...rest }) => ({
@@ -1216,6 +1235,7 @@ export function getPublicLiveFeed(): {
     }));
 
   const profiles = Object.values(state.profiles)
+    .filter(w => !allowedOwners || allowedOwners.has(w.userId))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 30)
     .map(toPublicProfile);
