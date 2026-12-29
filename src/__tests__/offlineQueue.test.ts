@@ -1,3 +1,4 @@
+import { syncServerAuthCapabilities } from '../lib/supabase';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   enqueueOfflineAction,
@@ -41,7 +42,9 @@ function createMockLocalStorage() {
 }
 
 describe('offlineQueue & file editability helpers', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({authenticated:true,email:'paid@example.test',userId:'user-123',cloudPlan:'pro'})));
+    await syncServerAuthCapabilities('test-token');
     const ls = createMockLocalStorage();
     const listeners = new Map<string, Set<Function>>();
     const mockWindow: any = {
@@ -61,7 +64,9 @@ describe('offlineQueue & file editability helpers', () => {
         return true;
       },
     };
+    ls.setItem('jottings_vault_owner_uid_v1', 'user-1');
     vi.stubGlobal('window', mockWindow);
+    vi.stubGlobal('localStorage', ls);
     vi.stubGlobal('navigator', { onLine: true });
     vi.stubGlobal('CustomEvent', class MockCustomEvent {
       type: string;
@@ -137,6 +142,11 @@ describe('offlineQueue & file editability helpers', () => {
     expect(events[events.length - 1]).toBe(1);
   });
 
+  it('does not enqueue another account’s content into the active owner vault', () => {
+    enqueueOfflineAction({ type: 'SAVE_APP_STATE', userId: 'different-user', payload: { theme: 'dark' } });
+    expect(getOfflineQueue()).toHaveLength(0);
+  });
+
   it('classifies empty extensionless and newly created code/text files as editable text instead of binary', () => {
     expect(
       detectViewerCategory({
@@ -169,7 +179,7 @@ describe('offlineQueue & file editability helpers', () => {
     ).toBe('binary');
   });
 
-  it('falls back to local app-state persistence and clears queued SAVE_APP_STATE when user_app_state table is missing (PGRST205)', async () => {
+  it('retains queued SAVE_APP_STATE when the cloud table is unavailable', async () => {
     setSupabaseConfig('https://example.supabase.co', 'public-anon-key');
     const pgrst205 = {
       code: 'PGRST205',
@@ -201,6 +211,7 @@ describe('offlineQueue & file editability helpers', () => {
     const restored = await fetchUserAppState('user-123');
     expect(restored?.bookmarkedDocIds).toEqual(['doc-1']);
 
+    window.localStorage.setItem('jottings_vault_owner_uid_v1', 'user-123');
     enqueueOfflineAction({
       type: 'SAVE_APP_STATE',
       userId: 'user-123',
@@ -210,9 +221,8 @@ describe('offlineQueue & file editability helpers', () => {
     expect(getOfflineQueue()).toHaveLength(1);
 
     const flushRes = await flushOfflineSyncQueue('user-123');
-    expect(flushRes.remaining).toHaveLength(0);
-    expect(flushRes.failed).toBe(0);
-    expect(getOfflineQueue()).toHaveLength(0);
+    expect(flushRes.remaining).toHaveLength(1);
+    expect(getOfflineQueue()).toHaveLength(1);
 
     fromSpy.mockRestore();
   });
