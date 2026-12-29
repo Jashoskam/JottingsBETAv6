@@ -18,6 +18,7 @@ export function boardFiles(p:StudioProject){
   return [{name:'project.json',body:JSON.stringify(p,null,2),id:p.id,dependencies:[]},...entries];
 }
 export function textPatch(n:StudioCanvasNode,value:string){
+  if(n.kind==='svg')return {...n,content:value,mediaUrl:'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(value),thumbnailUrl:undefined};
   if(n.kind==='note')return {...n,noteText:value,content:value};
   if(n.kind==='sheet'){
     const sheetData=JSON.parse(value);

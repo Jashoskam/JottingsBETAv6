@@ -116,6 +116,7 @@ async function installedEditors(){
   for(const name of editors){
     for(const dir of ['/Applications','/System/Applications',path.join(app.getPath('home'),'Applications')]){
       const bundle=path.join(dir,name+'.app');
+      if(name==='DaVinci Resolve'&&(await fs.lstat(path.join(dir,name,name+'.app')).catch(()=>null))?.isDirectory()){found.push({name,bundle:path.join(dir,name,name+'.app')});break;}
       if((await fs.lstat(bundle).catch(()=>null))?.isDirectory()){
         found.push({name,bundle});break;
       }
@@ -123,6 +124,13 @@ async function installedEditors(){
   }
   return found;
 }
+registerVaultHandler('labs:resolve-kit',async(_,payload)=>{
+  const pick=await dialog.showOpenDialog(mainWindow,{title:'Save a new timeline and three PNG cards',properties:['openDirectory','createDirectory']});
+  if(pick.canceled)return null;
+  const file=await require('./resolve-kit.cjs').writeKit(await fs.realpath(pick.filePaths[0]),payload);
+  shell.showItemInFolder(file);
+  return file;
+});
 registerVaultHandler('labs:apps',async()=> (await installedEditors()).map(a=>a.name));
 registerVaultHandler('labs:folder',async(_,files)=>{
   const save=files!==null;

@@ -1,3 +1,6 @@
+import {campaignBoard} from '../lib/campaignBoard';
+import {boardFiles} from '../lib/boardFiles';
+import LaunchFilm from './LaunchFilm';
 import {useEffect,useRef,useState} from 'react';
 import {artwork,blank,handoff,limits,page,palette,problems,readProject,suggest,type Project} from '../lib/labsProject';
 import LabsFilm from './LabsFilm';
@@ -39,6 +42,12 @@ export default function LocalLabs(){
     if(project!==blank)checkpoint();
     set(next);review(undefined);report('');
   }
+  async function saveBoard(){
+    try{
+      const folder=await (window as any).jottingDesktop.labsFolder(boardFiles(campaignBoard(project)));
+      report(folder?'Saved six assets in '+folder.root+'. Open this folder from Project board → Open revision.':'Save cancelled.');
+    }catch(e){report(String(e))}
+  }
   async function pack(){
     try{
       const files=handoff(project);
@@ -63,6 +72,7 @@ export default function LocalLabs(){
   };
   return <main className="localLabs">
     <header><a href="/">← Jottings</a><strong>JottingLabs</strong>{(windowSafeDesktop())&&<a href="/labs?board">Project board</a>}<small>Local studio</small>
+      {windowSafeDesktop()&&<button disabled={!!checks.length} onClick={saveBoard}>Save as board</button>}
       <button onClick={()=>download('project.json',JSON.stringify(project,null,2))}>Save project</button>
       <button className="primary" disabled={!!checks.length} onClick={pack}>Export kit ↓</button>
     </header>
@@ -110,11 +120,12 @@ export default function LocalLabs(){
           <button disabled={pending} onClick={()=>replace(item.data)}>Restore</button></details>)}
       </aside>
       <div className="labStage">
-        <nav>{['Page','Square','Story','Film','Source'].map(t=><button key={t} aria-pressed={tab===t} onClick={()=>show(t)}>{t}</button>)}</nav>
+        <nav>{['Page','Square','Story','Motion','Film','Source'].map(t=><button key={t} aria-pressed={tab===t} onClick={()=>show(t)}>{t}</button>)}</nav>
         <p role="status">{checks.join(' · ')||'Ready for kit export'} · Text {ink} · Contrast {ratio.toFixed(2)}:1</p>
         {notice&&<p role="alert">{notice}</p>}
         {tab==='Page'&&<iframe title="Interactive price calculator" sandbox="allow-scripts" srcDoc={page(project)}/>}
         {(tab==='Square'||tab==='Story')&&<img alt={project.headline||'Artwork preview'} src={'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(artwork(project,tab==='Story'))}/>}
+        <div hidden={tab!=='Motion'}><LaunchFilm project={project} active={tab==='Motion'}/></div>
         <div hidden={tab!=='Film'}><LabsFilm color={project.color}/></div>
         {tab==='Source'&&<><p>The kit includes HTML, SVGs, brand tokens, notes, project JSON a Figma development plugin and optional scripts for Photoshop, Blender and After Effects. See README.txt before running scripts. Import figma/manifest.json in Figma Desktop to insert both designs.</p><pre>{page(project)}</pre></>}
       </div>

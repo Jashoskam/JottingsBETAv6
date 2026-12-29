@@ -27,3 +27,11 @@ Save new revision writes a new timestamped folder into a directory you select. E
 Choose a detected text editor in Mac apps, or use Finder to edit a numbered text asset. Save the external file, then use Check external edits. Conflicting changes stop import. Keep both copies and reconcile them manually. Save a new revision after accepting changes. Open revision restores the saved board, then Check external edits imports subsequent file edits. A revision folder can be shared for asynchronous review. There is no automatic merge or presence on this local board.
 
 AI page plan requires a running local Ollama service that allows the app origin. Review the suggested text before applying. No generated script is executed. Retry model failures manually. The HTML export is a local file. Publishing still requires a deployment target.
+
+## Same-day launch demo
+
+1. In Local studio, enter the product name, headline, pitch, calculator button, brand color and unit price. Confirm the calculator total in Page.
+2. Open Motion. Choose portrait or landscape and two to five seconds per card. Preview the three titles. Render the silent animation while keeping the window visible, then play and download the result. Check device codec support before presenting.
+3. In the Mac build, Save Resolve timeline writes three still PNGs and Launch.fcpxml into a new folder. Use the timeline import command in Resolve. The XML references the absolute file locations. Keep the folder in place and check the import before presenting. It contains no audio or motion keyframes.
+4. Save as board creates an independent revision with the brief, HTML, color tokens, square and story SVGs and source project JSON. Save the original project and video before navigating. Open Project board and select Open revision. The exported files are snapshots. Regenerate them from Local studio after changing the project.
+5. In Mac apps, choose VS Code and open a numbered text file. Save the edit, choose Check external edits and review the import. Save another revision. Keep your original as a rollback point.
