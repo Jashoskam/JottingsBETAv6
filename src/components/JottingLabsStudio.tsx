@@ -1,3 +1,4 @@
+import ProjectFiles from './studio/ProjectFiles';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import html2canvas from 'html2canvas';
 import {
@@ -50,7 +51,6 @@ import type { AppAdapterCatalogEntry } from '../server/appAdapters';
 import { useAppTheme } from '../context/ThemeContext';
 import {
   createFallbackStarterProject,
-  createMinimalVectorEmblemUrl,
   createShowcaseBoardPreset,
 } from '../lib/studioShowcaseData';
 
@@ -213,13 +213,14 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
   const [peers, setPeers] = useState<Array<{ id: string; userName: string; color: string; role: string; cursor?: { x: number; y: number } }>>([]);
   const [agentCursor, setAgentCursor] = useState<{ x: number; y: number; label: string } | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
-  const [syncingNodeIds, setSyncingNodeIds] = useState<string[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pendingWsQueueRef = useRef<string[]>([]);
   const lastRevisionRef = useRef<number>(0);
   const cursorLastSentRef = useRef<number>(0);
-  const saveTimerRef = useRef<number | null>(null);
+  const pending = useRef(new Map<string,Partial<StudioProject>>());
+  const timers = useRef(new Map<string,number>());
+  const writes = useRef(new Map<string,Promise<void>>());
   const unsubSseRef = useRef<(() => void) | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
 
@@ -587,16 +588,28 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
     (projectId: string, patch: Partial<StudioProject>) => {
       setSaveStatus('unsaved');
       if (!studioSettings.autoSave) return;
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(async () => {
-        setSaveStatus('saving');
-        try {
-          await studioApi.updateProject(projectId, patch);
-          setSaveStatus('saved');
-        } catch {
-          setSaveStatus('unsaved');
-        }
-      }, 550);
+      const queue=pending.current;
+      queue.set(projectId,{...queue.get(projectId),...patch});
+      window.clearTimeout(timers.current.get(projectId));
+      timers.current.set(projectId,window.setTimeout(()=>{
+        const previous=writes.current.get(projectId)??Promise.resolve();
+        const next=previous.then(async()=>{
+          const data=queue.get(projectId);
+          if(!data)return;
+          queue.delete(projectId);
+          setSaveStatus('saving');
+          try{
+            await studioApi.updateProject(projectId,data);
+          }catch{
+            queue.set(projectId,{...data,...queue.get(projectId)});
+          }
+        });
+        writes.current.set(projectId,next);
+        void next.finally(()=>{
+          if(writes.current.get(projectId)===next)writes.current.delete(projectId);
+          setSaveStatus(queue.size?'unsaved':writes.current.size?'saving':'saved');
+        });
+      },550));
     },
     [studioSettings.autoSave]
   );
@@ -719,62 +732,21 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
         width: dims.w,
         height: dims.h,
         zIndex: idx + 2,
-        sourceApplication:
-          kind === 'model3d' || kind === 'code'
-            ? 'Blender'
-            : kind === 'svg'
-            ? 'Illustrator'
-            : kind === 'artboard'
-            ? 'Figma'
-            : 'JottingLabs',
-        mediaUrl: kind === 'svg' ? createMinimalVectorEmblemUrl() : undefined,
-        thumbnailUrl: kind === 'svg' ? createMinimalVectorEmblemUrl() : undefined,
+        sourceApplication: 'JottingLabs',
         artboard:
           kind === 'artboard'
             ? {
-                eyebrow: 'NORTHLIGHT · DRAFT',
-                headline: 'Minimal Editorial Layout',
+                eyebrow: '',
+                headline: 'Untitled',
                 subcopy: 'Double-click to edit copy & gradient or connect an AI task.',
-                cta: 'Explore →',
+                cta: '',
                 gradient: 'linear-gradient(135deg, #141715 0%, #1E3328 60%, #2E6F4E 100%)',
                 aspect: '16:9',
               }
             : undefined,
-        content:
-          kind === 'document'
-            ? '# Specification\n\nDouble-click to edit markdown or ask the workspace agent to draft deliverables.'
-            : kind === 'code'
-            ? `import bpy\n\n# Procedural rim light preset\nlight = bpy.data.lights.new(name="RimKey", type='AREA')\nlight.energy = 240`
-            : kind === 'model3d'
-            ? JSON.stringify(
-                {
-                  sceneName: 'Studio_Study',
-                  materials: [{ name: 'Matte_Moss', baseColor: '#2E6F4E', metallic: 0.8, roughness: 0.28 }],
-                },
-                null,
-                2
-              )
-            : undefined,
-        sheetData:
-          kind === 'sheet'
-            ? [
-                ['Deliverable', 'Format', 'Ratio', 'Owner'],
-                ['Hero Keyframe', '.png / .glb', '16:9', 'Blender'],
-                ['System Tokens', '.svg / Figma', 'Modular', 'Design'],
-                ['Final Edit', '.mp4 / .webm', '60fps', 'Video Lab'],
-              ]
-            : undefined,
-        generativeUiSpec:
-          kind === 'generative_ui'
-            ? {
-                id: `ui-slider-${Date.now()}`,
-                kind: 'slider',
-                title: 'Rim Exposure Trim',
-                subtitle: 'Interactive studio parameter preview',
-                payload: { label: 'Key Intensity', min: 0, max: 200, step: 5, value: 120, unit: 'lux' },
-              }
-            : undefined,
-        noteText: kind === 'note' ? 'Capture creative direction, palette ratios, or frame review feedback.' : undefined,
+        content: kind === 'svg' ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 220"></svg>' : kind === 'model3d' ? '{"objects":[]}' : '',
+        sheetData: kind === 'sheet' ? [['Column A','Column B'],['','']] : undefined,
+        noteText: kind === 'note' ? '' : undefined,
         createdAt: now,
         updatedAt: now,
       };
@@ -786,6 +758,7 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
 
   const handleLoadShowcase = useCallback(() => {
     const now = new Date().toISOString();
+    if (activeProject.nodes.length || activeProject.artifacts.length) { window.alert("Open an empty project to load the example."); return; }
     const preset = createShowcaseBoardPreset(activeProject.id, now);
     setUndoStack((prev) => [...prev.slice(-24), activeProject.nodes]);
     setRedoStack([]);
@@ -1297,80 +1270,6 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
     [activeProject.id, activeProject.nodes, handleChangeNodes]
   );
 
-  const handleSyncNodeToApp = useCallback(
-    async (node: StudioCanvasNode, action: 'connect' | 'sync' | 'execute' | 'push' = 'sync') => {
-      setSyncingNodeIds((prev) => (prev.includes(node.id) ? prev : [...prev, node.id]));
-      try {
-        const res = await studioApi.syncFileWithApp({
-          projectId: activeProject.id,
-          nodeId: node.id,
-          targetApp: node.sourceApplication,
-          action,
-          content: node.content,
-          title: node.title,
-          bridgeConnected: Boolean(bridgeStatus?.authorized),
-          node: { ...node, localFilePath: undefined },
-        });
-        if (Array.isArray(res.updatedNodes) && res.updatedNodes.length > 0) {
-          setProjects((prev) =>
-            prev.map((p) => {
-              if (p.id !== activeProject.id) return p;
-              const nextNodes = [...p.nodes];
-              for (const u of res.updatedNodes) {
-                const idx = nextNodes.findIndex((x) => x.id === u.id);
-                if (idx >= 0) nextNodes[idx] = { ...nextNodes[idx], ...u };
-                else nextNodes.push(u);
-              }
-              return { ...p, nodes: nextNodes, updatedAt: new Date().toISOString() };
-            })
-          );
-          sendWsReliable({ type: 'node:upsert', nodes: res.updatedNodes });
-        }
-        sendWsReliable({
-          type: 'app:sync',
-          nodeId: node.id,
-          connection: res.connection,
-          executionOutput: res.executionOutput,
-        });
-      } catch (err) {
-        console.warn('[JottingLabs Studio] Live app sync warning:', err);
-      } finally {
-        setSyncingNodeIds((prev) => prev.filter((id) => id !== node.id));
-      }
-    },
-    [activeProject.id, bridgeStatus?.authorized, sendWsReliable]
-  );
-
-  const handleSyncAllFilesToApps = useCallback(async () => {
-    const fileNodes = activeProject.nodes.filter((n) => n.kind !== 'frame');
-    const ids = fileNodes.map((n) => n.id);
-    setSyncingNodeIds(ids);
-    try {
-      const res = await studioApi.syncAllProjectFiles({
-        projectId: activeProject.id,
-        bridgeConnected: Boolean(bridgeStatus?.authorized),
-      });
-      if (Array.isArray(res.updatedNodes) && res.updatedNodes.length > 0) {
-        setProjects((prev) =>
-          prev.map((p) => {
-            if (p.id !== activeProject.id) return p;
-            const map = new Map(res.updatedNodes.map((u) => [u.id, u]));
-            return {
-              ...p,
-              nodes: p.nodes.map((n) => (map.has(n.id) ? { ...n, ...map.get(n.id)! } : n)),
-              updatedAt: new Date().toISOString(),
-            };
-          })
-        );
-        sendWsReliable({ type: 'node:upsert', nodes: res.updatedNodes });
-      }
-    } catch (err) {
-      console.warn('[JottingLabs Studio] Sync all files failed:', err);
-    } finally {
-      setSyncingNodeIds([]);
-    }
-  }, [activeProject.id, activeProject.nodes, bridgeStatus?.authorized, sendWsReliable]);
-
   const handleToggleFullscreen = () => {
     if (!document.fullscreenElement) {
       rootRef.current?.requestFullscreen?.().catch(() => {});
@@ -1413,7 +1312,7 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
           else setActiveModal(sec);
         }}
         onToggleAssistant={() => setAssistantCollapsed((c) => !c)}
-        connectedAppsCount={bridgeStatus?.authorized ? bridgeStatus.apps.filter((a) => a.installed).length : activeProject.connectedApps.length}
+        connectedAppsCount={bridgeStatus?.authorized ? bridgeStatus.apps.filter((a) => a.installed).length : 0}
         runningAgentsCount={activeRun ? 1 : 0}
         providers={providers}
         darkMode={darkMode}
@@ -1450,6 +1349,7 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
           peers={peers}
         />
 
+        <ProjectFiles key={activeProject.id} project={activeProject} change={nodes=>handleChangeNodes(nodes,true)}/>
         <InfiniteCanvasBoard
           boardRef={boardRef}
           nodes={activeProject.nodes}
@@ -1518,8 +1418,6 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
             }
           }}
           wsConnected={wsConnected}
-          syncingNodeIds={syncingNodeIds}
-          onSyncNodeToApp={handleSyncNodeToApp}
           onOpenAppsModal={() => setActiveModal('apps')}
         />
       </div>
@@ -1701,9 +1599,6 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
         onStageMediaNode={handleStageMediaNode}
         runs={runsHistory}
         wsConnected={wsConnected}
-        syncingNodeIds={syncingNodeIds}
-        onSyncNodeToApp={handleSyncNodeToApp}
-        onSyncAllFilesToApps={handleSyncAllFilesToApps}
       />
     </div>
   );

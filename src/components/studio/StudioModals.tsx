@@ -184,7 +184,7 @@ const STUDIO_HOTKEYS = [
 ];
 
 function formatIntegrationLabel(status: string, installed: boolean): { text: string; tone: 'ok' | 'accent' | 'muted' } {
-  if (installed || status === 'connected') return { text: 'Ready locally', tone: 'ok' };
+  if (installed) return { text: 'Detected locally', tone: 'ok' };
   if (status === 'plugin_required') return { text: 'Plugin manifest', tone: 'accent' };
   if (status === 'auth_required') return { text: 'Token / MCP', tone: 'muted' };
   if (status === 'bridge_required') return { text: 'Via Bridge', tone: 'muted' };
@@ -1098,7 +1098,7 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
                 <div className="space-y-5">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
-                      <h2 className="text-lg font-semibold tracking-tight">Connected Apps &amp; Live Files</h2>
+                      <h2 className="text-lg font-semibold tracking-tight">App adapters &amp; files</h2>
                       <p className={`text-xs mt-1 ${mutedCls}`}>
                         {adapters.length} creative tools · WebSocket room {wsConnected ? 'connected (/ws/studio)' : 'connecting...'}
                       </p>
@@ -1130,7 +1130,7 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
                   {/* Active Canvas Files -> Real-Time App Channels */}
                   <div className={`rounded-xl border overflow-hidden ${borderCls}`}>
                     <div className={`flex items-center justify-between px-3.5 py-2.5 border-b text-xs font-medium ${borderCls} ${subtleSurfaceCls}`}>
-                      <span>Project Files Connected to Realtime Apps</span>
+                      <span>Project file targets</span>
                       <span className={`font-mono text-[11px] ${wsConnected ? 'text-[#2E6F4E] dark:text-emerald-400' : mutedCls}`}>
                         {wsConnected ? 'WS /ws/studio Live' : 'Reconnecting WS...'}
                       </span>
@@ -1160,7 +1160,7 @@ export const StudioModals: React.FC<StudioModalsProps> = ({
                                   </span>
                                 </div>
                                 <div className={`mt-0.5 pl-4 font-mono text-[10.5px] truncate ${mutedCls}`}>
-                                  {conn?.lastOutput || conn?.channel || 'Ready for live WebSocket & adapter sync'}
+                                  {conn?.lastOutput || conn?.channel || 'No sync confirmed'}
                                 </div>
                               </div>
                               {onSyncNodeToApp && (

@@ -2,6 +2,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('jottingDesktop', {
   isElectron: true,
+  labsResolveKit: payload => ipcRenderer.invoke('labs:resolve-kit',payload),
+  labsApps: () => ipcRenderer.invoke('labs:apps'),
+  labsFolder: files => ipcRenderer.invoke('labs:folder',files),
+  labsRefresh: (token, editor) => ipcRenderer.invoke('labs:refresh',token,editor),
   platform: process.platform,
   arch: process.arch,
   getHostedApiOrigin: () => ipcRenderer.invoke('jotting:hosted-api-origin'),

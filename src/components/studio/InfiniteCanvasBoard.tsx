@@ -45,6 +45,7 @@ interface RemotePeerCursor {
 }
 
 interface InfiniteCanvasBoardProps {
+  localTextOnly?: boolean;
   boardRef: React.RefObject<HTMLDivElement | null>;
   nodes: StudioCanvasNode[];
   edges: StudioWireEdge[];
@@ -80,6 +81,7 @@ interface InfiniteCanvasBoardProps {
 }
 
 export const InfiniteCanvasBoard: React.FC<InfiniteCanvasBoardProps> = ({
+  localTextOnly = false,
   boardRef,
   nodes,
   edges,
@@ -1249,7 +1251,7 @@ export const InfiniteCanvasBoard: React.FC<InfiniteCanvasBoardProps> = ({
             <div className="space-y-1">
               <h3 className="text-sm font-semibold tracking-tight">Blank Spatial Canvas</h3>
               <p className={`text-xs leading-relaxed ${darkMode ? 'text-neutral-400' : 'text-neutral-500'}`}>
-                Drop individual docs, 3D rigs, artboards, and SVG marks below — or load the multi-tool showcase board to preview everything interconnected.
+                Add a document or note below. Use the wire tool to connect text sources to a document.
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
@@ -1259,17 +1261,17 @@ export const InfiniteCanvasBoard: React.FC<InfiniteCanvasBoardProps> = ({
                   onClick={onLoadShowcase}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#2E6F4E] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#24593E] transition-colors"
                 >
-                  <Sparkles className="w-3.5 h-3.5" /> Load Full Tool Showcase
+                  <Sparkles className="w-3.5 h-3.5" /> Load example data
                 </button>
               )}
               <button
                 type="button"
-                onClick={() => onAddNode('model3d')}
+                onClick={() => onAddNode('document')}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium ${
                   darkMode ? 'border-white/12 hover:bg-white/5' : 'border-black/12 hover:bg-black/5'
                 }`}
               >
-                <Box className="w-3.5 h-3.5" /> Drop 3D Rig
+                <Box className="w-3.5 h-3.5" /> Add document
               </button>
             </div>
           </div>
@@ -1294,7 +1296,7 @@ export const InfiniteCanvasBoard: React.FC<InfiniteCanvasBoardProps> = ({
             { kind: 'note', label: 'Note', tip: 'Add Studio Note | Art direction & review feedback', icon: StickyNote },
             { kind: 'frame', label: 'Frame', tip: 'Add Spatial Frame | Organize grouped nodes', icon: FolderPlus },
           ] as const
-        ).map((item) => {
+        ).filter(item=>!localTextOnly||!['model3d','artboard'].includes(item.kind)).map((item) => {
           const Icon = item.icon;
           return (
             <button
@@ -1320,7 +1322,7 @@ export const InfiniteCanvasBoard: React.FC<InfiniteCanvasBoardProps> = ({
               className="whitespace-nowrap shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-[#2E6F4E] dark:text-emerald-400 hover:bg-[#2E6F4E]/10 inline-flex items-center gap-1.5 transition-colors"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Showcase</span>
+              <span>Load example</span>
             </button>
           </>
         )}
