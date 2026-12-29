@@ -21,6 +21,7 @@ export default function LabsFilm({color}:{color:string}){
   const [shots,set]=useState<(Shot & {id:string})[]>([]);
   const [portrait,orient]=useState(false);
   const [result,save]=useState<Blob>();
+  const [metrics,measure]=useState('');
   const [error,report]=useState('');
   const [progress,track]=useState<number>();
   useEffect(()=>{
@@ -37,7 +38,11 @@ export default function LabsFilm({color}:{color:string}){
   async function record(){
     controller.current=new AbortController();
     report('');track(0);
-    try{save(await renderTimeline(shots,color,portrait,controller.current.signal,track))}
+    try{
+      const t=performance.now();
+      const video=await renderTimeline(shots,color,portrait,controller.current.signal,track);
+      save(video);measure(((performance.now()-t)/1000).toFixed(2)+'s encoding · '+video.size.toLocaleString()+' bytes · '+video.type);
+    }
     catch(err){report(String(err))}
     finally{track(undefined)}
   }
@@ -96,6 +101,6 @@ export default function LabsFilm({color}:{color:string}){
     </fieldset>
     {progress!==undefined&&<><progress value={progress} max={1}/><button onClick={()=>controller.current?.abort()}>Cancel render</button></>}
     {error&&<p role="alert">{error}</p>}
-    {url&&result&&<article><h3>Last render</h3><video controls playsInline src={url}/><a download={'teaser.'+(result.type.includes('mp4')?'mp4':'webm')} href={url}>Download video</a></article>}
+    {url&&result&&<article><h3>Last render</h3><p>{metrics}</p><video controls playsInline src={url}/><a download={'teaser.'+(result.type.includes('mp4')?'mp4':'webm')} href={url}>Download video</a></article>}
   </section>;
 }

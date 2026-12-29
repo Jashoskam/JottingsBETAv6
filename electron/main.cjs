@@ -107,6 +107,54 @@ function registerVaultHandler(channel, fn) {
   });
 }
 
+const labFiles = require('./labs-files.cjs');
+const labSessions = new Map();
+const editors = ['Visual Studio Code','Zed','Sublime Text','TextEdit','Blender','Figma','DaVinci Resolve'];
+async function installedEditors(){
+  if(process.platform!=='darwin')return [];
+  const found=[];
+  for(const name of editors){
+    for(const dir of ['/Applications','/System/Applications',path.join(app.getPath('home'),'Applications')]){
+      const bundle=path.join(dir,name+'.app');
+      if((await fs.lstat(bundle).catch(()=>null))?.isDirectory()){
+        found.push({name,bundle});break;
+      }
+    }
+  }
+  return found;
+}
+registerVaultHandler('labs:apps',async()=> (await installedEditors()).map(a=>a.name));
+registerVaultHandler('labs:folder',async(_,files)=>{
+  const save=files!==null;
+  const pick=await dialog.showOpenDialog(mainWindow,{
+    title:save?'Save a new JottingLabs revision inside this folder':'Open a JottingLabs revision with registry.json',
+    properties:['openDirectory','createDirectory']
+  });
+  if(pick.canceled)return null;
+  const parent=await fs.realpath(pick.filePaths[0]);
+  const root=save?(await labFiles.snapshot(parent,files)).root:parent;
+  const contents=await labFiles.inspect(root);
+  const token=require('node:crypto').randomUUID();
+  labSessions.set(token,root);
+  return {token,root,files:contents,apps:(await installedEditors()).map(a=>a.name)};
+});
+registerVaultHandler('labs:refresh',async(_,token,editor)=>{
+  const root=labSessions.get(token);
+  if(!root||await fs.realpath(root)!==root)throw Error('Reopen the project folder');
+  if(editor==='Finder')shell.showItemInFolder(path.join(root,'registry.json'));
+  else if(editor){
+    const target=(await installedEditors()).find(a=>a.name===editor);
+    if(!target||!editors.slice(0,4).includes(editor))throw Error('Unsupported text editor');
+    const pick=await dialog.showOpenDialog(mainWindow,{defaultPath:root,properties:['openFile'],title:'Open a project text file in '+editor});
+    if(!pick.canceled){
+      const file=pick.filePaths[0];
+      if(path.dirname(file)!==root||!/^asset-\d+\.(md|txt|json|html|svg)$/.test(path.basename(file))||await fs.realpath(file)!==file)throw Error('Select an asset in this revision');
+      await require('node:util').promisify(require('node:child_process').execFile)('/usr/bin/open',['-a',target.bundle,file]);
+    }
+  }
+  return labFiles.inspect(root);
+});
+
 // Stable browser storage origin independent of process restarts.
 function configuredApiOrigin() {
   let packaged = null;

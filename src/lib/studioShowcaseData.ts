@@ -397,19 +397,9 @@ bsdf.inputs["Roughness"].default_value = 0.24`,
 export function createFallbackStarterProject(): StudioProject {
   const now = new Date().toISOString();
   const projectId = 'proj-local-fallback';
-  const showcase = createShowcaseBoardPreset(projectId, now);
   return {
-    id: projectId,
-    title: 'Launch film · Monolith 01',
-    description:
-      'Multi-surface spatial canvas connecting architectural brief, SVG vector marks, interactive 3D rigs, shader scripts, and deliverable tracking.',
-    scope: 'private',
-    workspaceName: 'Northlight Studio',
-    updatedAt: now,
-    createdAt: now,
-    nodes: showcase.nodes,
-    edges: showcase.edges,
-    artifacts: showcase.artifacts,
-    connectedApps: ['blender', 'figma', 'illustrator', 'photoshop', 'after-effects', 'premiere-pro'],
+    id: projectId, title: 'Untitled project', description: '', scope: 'private',
+    workspaceName: 'JottingLabs', updatedAt: now, createdAt: now,
+    nodes: [], edges: [], artifacts: [], connectedApps: [],
   };
 }

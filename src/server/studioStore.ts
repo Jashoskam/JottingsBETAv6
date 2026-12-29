@@ -12,10 +12,7 @@ import type {
   WorkflowTemplate,
 } from '../types/studio';
 import { BUILTIN_WORKFLOW_TEMPLATES } from '../lib/agent/workflowTemplates';
-import {
-  createSeedBlueprintSvgUrl,
-  createShowcaseBoardPreset,
-} from '../lib/studioShowcaseData';
+import { createFallbackStarterProject } from '../lib/studioShowcaseData';
 
 const STORE_DIR = stateDirectory('.jottinglabs-agent');
 const STORE_FILE = path.join(STORE_DIR, 'studio-store.json');
@@ -33,103 +30,8 @@ function nowIso(): string {
 }
 
 function createDefaultStoreData(): StudioPersistedStore {
-  const t = nowIso();
-  const brandKitId = 'bk-northlight-studio';
-  const starterProjectId = 'proj-launch-film';
-
-  const brandKit: BrandKitConfig = {
-    id: brandKitId,
-    name: 'Northlight Studio',
-    tagline: 'Precision architectural motion & minimal industrial systems',
-    logos: [
-      {
-        id: 'logo-nl-1',
-        name: 'Northlight Emblem',
-        url: createSeedBlueprintSvgUrl('NORTHLIGHT', '#141715', '#F7F7F5', 'Primary Wordmark'),
-        minWidthPx: 120,
-        clearSpaceRatio: 0.25,
-      },
-    ],
-    palette: [
-      { name: 'Carbon Ink', hex: '#141715', role: 'primary' },
-      { name: 'Warm Alabaster', hex: '#F6F6F4', role: 'neutral' },
-      { name: 'Studio Moss', hex: '#2E6F4E', role: 'accent' },
-      { name: 'Slate Mist', hex: '#6B726E', role: 'secondary' },
-      { name: 'Neon Magenta (Disallowed)', hex: '#FF00FF', role: 'accent', forbidden: true },
-    ],
-    typography: {
-      displayFont: 'Plus Jakarta Sans',
-      bodyFont: 'DM Sans',
-      monoFont: 'JetBrains Mono',
-      minBodySizePx: 12,
-      forbiddenFonts: ['Comic Sans MS', 'Papyrus'],
-    },
-    photographyGuidelines: 'Natural directional studio rim lighting, clean matte surfaces, restrained contrast.',
-    toneOfVoice: 'Direct, architectural, understated, free of hype.',
-    layoutRules: [
-      'Maintain 24px minimum outer grid margin on artboards',
-      'Prefer hairline 1px borders and clean typographic hierarchy',
-    ],
-    restrictedElements: ['neon glow', 'clipart', 'heavy drop shadow'],
-    namingConventionRegex: '^[A-Za-z0-9\\s\\-_().]+$',
-    requiredDimensions: [{ label: '16:9 Master Frame', width: 1920, height: 1080 }],
-    updatedAt: t,
-  };
-
-  const showcase = createShowcaseBoardPreset(starterProjectId, t);
-
-  const projects: StudioProject[] = [
-    {
-      id: starterProjectId,
-      title: 'Launch film · Monolith 01',
-      description:
-        'Multi-surface spatial canvas connecting architectural brief, SVG vector marks, interactive 3D rigs, shader scripts, and deliverable tracking.',
-      scope: 'private',
-      workspaceName: 'Northlight Studio',
-      updatedAt: t,
-      createdAt: t,
-      nodes: showcase.nodes,
-      edges: showcase.edges,
-      artifacts: showcase.artifacts,
-      brandKitId,
-      connectedApps: ['blender', 'figma', 'illustrator', 'photoshop', 'after-effects', 'premiere-pro'],
-      shareRole: 'owner',
-    },
-  ];
-
-  const memories: MemoryRecord[] = [
-    {
-      id: 'mem-brand-1',
-      scope: 'brand',
-      brandKitId,
-      key: 'Primary Aesthetic Direction',
-      value: 'Restrained Swiss/architectural typography, 1px hairline dividers, Carbon Ink (#141715) and Studio Moss (#2E6F4E). Never use neon gradients.',
-      source: 'Brand Kit Seed',
-      confidence: 0.96,
-      enabled: true,
-      createdAt: t,
-      updatedAt: t,
-    },
-    {
-      id: 'mem-user-1',
-      scope: 'user',
-      key: '3D Export Preference',
-      value: 'Always export both editable .blend source and web-previewable .glb alongside PNG clay renders.',
-      source: 'User Preference',
-      confidence: 0.92,
-      enabled: true,
-      createdAt: t,
-      updatedAt: t,
-    },
-  ];
-
-  return {
-    projects,
-    brandKits: [brandKit],
-    memories,
-    customWorkflows: [],
-    comments: [],
-  };
+  const project = { ...createFallbackStarterProject(), id: 'proj-launch-film', shareRole: 'owner' as const };
+  return {projects:[project],brandKits:[],memories:[],customWorkflows:[],comments:[]};
 }
 
 let cachedStore: StudioPersistedStore | null = null;
@@ -141,24 +43,7 @@ function loadStore(): StudioPersistedStore {
     if (fs.existsSync(STORE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
       if (parsed && Array.isArray(parsed.projects)) {
-        const projects: StudioProject[] = parsed.projects.map((p: StudioProject) => {
-          if (
-            p.id === 'proj-launch-film' &&
-            (p.nodes.length === 0 || (p.title === 'Launch film' && p.nodes.some((n) => n.id === 'frame-today')))
-          ) {
-            const t = nowIso();
-            const showcase = createShowcaseBoardPreset(p.id, t);
-            return {
-              ...p,
-              title: 'Launch film · Monolith 01',
-              nodes: showcase.nodes,
-              edges: showcase.edges,
-              artifacts: showcase.artifacts,
-              updatedAt: t,
-            };
-          }
-          return p;
-        });
+        const projects: StudioProject[] = parsed.projects;
         cachedStore = {
           projects,
           brandKits: Array.isArray(parsed.brandKits) ? parsed.brandKits : [],

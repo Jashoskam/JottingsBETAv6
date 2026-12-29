@@ -3,6 +3,7 @@ import {artwork,blank,handoff,limits,page,palette,problems,readProject,suggest,t
 import LabsFilm from './LabsFilm';
 import './localLabs.css';
 
+function windowSafeDesktop(){return typeof window!=='undefined' && !!(window as any).jottingDesktop?.labsFolder}
 function download(name:string,data:Blob|string){
   const a=document.createElement('a');
   a.href=URL.createObjectURL(typeof data==='string'?new Blob([data],{type:'application/json'}):data);
@@ -61,7 +62,7 @@ export default function LocalLabs(){
     return <label>{label}{multi?<textarea {...props} rows={4}/>:<input {...props} type={k==='color'?'color':'text'}/>}</label>;
   };
   return <main className="localLabs">
-    <header><a href="/">← Jottings</a><strong>JottingLabs</strong><small>Local studio</small>
+    <header><a href="/">← Jottings</a><strong>JottingLabs</strong>{(windowSafeDesktop())&&<a href="/labs?board">Project board</a>}<small>Local studio</small>
       <button onClick={()=>download('project.json',JSON.stringify(project,null,2))}>Save project</button>
       <button className="primary" disabled={!!checks.length} onClick={pack}>Export kit ↓</button>
     </header>

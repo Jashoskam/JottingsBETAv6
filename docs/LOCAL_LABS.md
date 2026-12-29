@@ -17,3 +17,13 @@ Choose **Open JottingLabs** on the home screen or visit `/labs`. Developer Studi
 Run `node_modules/.bin/vitest run src/__tests__/labsProject.test.tsx src/__tests__/studioReadiness.test.ts` after installing dependencies. Also run the full suite with loopback networking available. Before a public release, test recording and playback on Mac, iPhone and Android, exercise an installed local model, open every native project, and verify edits survive a save and reopen in the target app. The generated ZIP does not verify those steps.
 
 For the local release folder on this Mac, run `/bin/bash ./Upload-Jottings.command --check` from the root to verify the patch checksum. Without --check the script clones the beta branch by SSH, checks and applies the patch, and pushes only that branch. It needs the release-desktop directory on this Mac. No change to macOS security settings is required.
+
+## Mac project board
+
+Open Local studio, then Project board. Add two documents, enter some text in the first and draw a wire from it to the second. Run text wires to replace destination text in incoming wire order. An HTML destination escapes input and builds a static page. Select Edit to inspect source, preview it without scripts or export index.html. Undo restores the last canvas snapshot. Run wires manually after changing inputs. Unsupported targets, cycles and empty sources stop the build.
+
+Save new revision writes a new timestamped folder into a directory you select. Each revision contains project.json, registry.json with per-file hashes and upstream node IDs, and one numbered file per node. Complex nodes are JSON descriptions. Linked remote media and native application projects are not downloaded. The total payload is capped at 32 MiB. Treat the folder as private and open only trusted revisions. Save before leaving the board.
+
+Choose a detected text editor in Mac apps, or use Finder to edit a numbered text asset. Save the external file, then use Check external edits. Conflicting changes stop import. Keep both copies and reconcile them manually. Save a new revision after accepting changes. Open revision restores the saved board, then Check external edits imports subsequent file edits. A revision folder can be shared for asynchronous review. There is no automatic merge or presence on this local board.
+
+AI page plan requires a running local Ollama service that allows the app origin. Review the suggested text before applying. No generated script is executed. Retry model failures manually. The HTML export is a local file. Publishing still requires a deployment target.

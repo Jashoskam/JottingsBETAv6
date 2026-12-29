@@ -243,7 +243,7 @@ export const StudioLeftSidebar: React.FC<StudioLeftSidebarProps> = ({
             >
               <span className="flex items-center gap-2">
                 <AppWindow className={`w-3.5 h-3.5 ${mutedText}`} />
-                Connected apps
+                Detected apps
               </span>
               <span className={`font-mono text-[11px] tabular-nums ${mutedText}`}>{connectedAppsCount}</span>
             </button>
@@ -369,7 +369,7 @@ export const StudioLeftSidebar: React.FC<StudioLeftSidebarProps> = ({
             <div className="min-w-0">
               <div className="truncate text-xs font-medium">{workspaceName}</div>
               <div className={`truncate text-[10px] ${mutedText}`}>
-                {providers.filter((p) => p.available).length} AI providers ready
+                {providers.filter((p) => p.available).length} providers configured
               </div>
             </div>
           </div>
