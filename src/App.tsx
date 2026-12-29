@@ -8839,7 +8839,7 @@ function WorkspaceApp({
                         window.dispatchEvent(new Event('jottinglabs:portal-nav'));
                       }
                     }
-                  : undefined
+                  : () => window.location.assign('/labs')
               }
               onOpenSettingsModal={() => setIsSettingsModalOpen(true)}
               canUndo={canUndo}
@@ -8968,7 +8968,7 @@ function WorkspaceApp({
                       window.dispatchEvent(new Event('jottinglabs:portal-nav'));
                     }
                   }
-                : undefined
+                : () => window.location.assign('/labs')
             }
             theme={theme}
             onToggleTheme={handleToggleTheme}
@@ -11263,11 +11263,12 @@ export default function App() {
               403 · Out of Bounds
             </div>
             <h1 className="text-xl font-semibold tracking-tight">
-              JottingLabs Lab Restricted
+              Developer tools require access
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
               This experimental studio environment is restricted to authorized developer accounts configured on the server.
             </p>
+            <a className="inline-block underline font-medium" href="/labs">Open local JottingLabs</a>
             <div className="pt-2 flex items-center justify-center gap-3">
               <button
                 type="button"

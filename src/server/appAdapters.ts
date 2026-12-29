@@ -102,7 +102,7 @@ export const APPLICATION_ADAPTER_CATALOG: AppAdapterCatalogEntry[] = [
     unsupportedOperations: [
       'Cloud timeline editing without Premiere Pro running on Local Bridge host',
     ],
-    notes: 'Falls back to FFmpeg video assembly (`media.ffmpeg_assemble`) when Premiere is unavailable.',
+    notes: 'Requires the Premiere adapter. Browser Media Lab can trim a local clip separately.',
   },
   {
     id: 'davinci-resolve',
@@ -381,15 +381,13 @@ export function estimateCreativeMediaCost(params: {
 
   return {
     kind: 'video',
-    provider: 'FFmpeg Frame/Motion Assembler',
-    model: 'ffmpeg-h264',
+    provider: 'Server video assembly',
+    model: 'unavailable',
     requiresPaidCredits: false,
-    estimatedCreditsLabel: '0 cloud credits (local server FFmpeg render)',
-    estimatedCostUsd: '$0.00',
-    available: Boolean(params.hasFfmpeg),
-    unavailableReason: params.hasFfmpeg
-      ? undefined
-      : 'FFmpeg binary was not detected on this host.',
+    estimatedCreditsLabel: 'Unavailable',
+    estimatedCostUsd: 'N/A',
+    available: false,
+    unavailableReason: 'Server rendering is unavailable. Use Browser Media Lab for local trimming.',
   };
 }
 

@@ -1,3 +1,4 @@
+import { recordClip } from '../../lib/studioClip';
 import React, { useEffect, useRef, useState } from 'react';
 import { Camera, Download, Film, Scissors, Upload } from 'lucide-react';
 import type { StudioCanvasNode } from '../../types/studio';
@@ -23,12 +24,14 @@ export const BrowserMediaProcessor: React.FC<BrowserMediaProcessorProps> = ({
   const [trimEnd, setTrimEnd] = useState<number>(0);
   const [processing, setProcessing] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const exportController = useRef<AbortController | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const objectUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
+      exportController.current?.abort();
       if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
     };
   }, []);
@@ -71,66 +74,20 @@ export const BrowserMediaProcessor: React.FC<BrowserMediaProcessorProps> = ({
       setStatusNote('MediaRecorder video export is unavailable in this browser or no video is loaded.');
       return;
     }
-    const start = Math.max(0, trimStart);
-    const end = Math.max(start + 0.4, trimEnd || durationSec || 2);
+    const controller = new AbortController();
+    exportController.current = controller;
     setProcessing(true);
-    setStatusNote(`Recording trimmed segment (${start.toFixed(1)}s - ${end.toFixed(1)}s)...`);
-
+    setStatusNote('Recording in real time. Keep this tab visible.');
+    const start = trimStart, end = trimEnd;
     try {
-      const offscreen = document.createElement('canvas');
-      offscreen.width = Math.min(1280, vid.videoWidth);
-      offscreen.height = Math.round((offscreen.width / vid.videoWidth) * vid.videoHeight);
-      const ctx = offscreen.getContext('2d');
-      if (!ctx) throw new Error('Canvas 2D context unavailable');
-
-      const stream = offscreen.captureStream(30);
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-        ? 'video/webm;codecs=vp9'
-        : 'video/webm';
-      const recorder = new MediaRecorder(stream, { mimeType });
-      const chunks: BlobPart[] = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
-      };
-
-      const donePromise = new Promise<Blob>((resolve) => {
-        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
-      });
-
-      vid.currentTime = start;
-      await new Promise<void>((resolve) => {
-        const onSeeked = () => {
-          vid.removeEventListener('seeked', onSeeked);
-          resolve();
-        };
-        vid.addEventListener('seeked', onSeeked);
-      });
-
-      recorder.start();
-      await vid.play();
-
-      let raf = 0;
-      const drawLoop = () => {
-        ctx.drawImage(vid, 0, 0, offscreen.width, offscreen.height);
-        if (vid.currentTime >= end || vid.ended) {
-          vid.pause();
-          if (recorder.state !== 'inactive') recorder.stop();
-          return;
-        }
-        raf = window.requestAnimationFrame(drawLoop);
-      };
-      raf = window.requestAnimationFrame(drawLoop);
-
-      const blob = await donePromise;
-      window.cancelAnimationFrame(raf);
-
+      const {blob,extension,audio} = await recordClip(vid,start,end,controller.signal);
       // Download file immediately
       const dlUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = dlUrl;
-      a.download = `${sourceName.replace(/[^a-zA-Z0-9_-]/g, '_')}_trim.webm`;
+      a.download = `${sourceName.replace(/[^a-zA-Z0-9_-]/g, '_')}_trim.${extension}`;
       a.click();
-      URL.revokeObjectURL(dlUrl);
+      window.setTimeout(() => URL.revokeObjectURL(dlUrl), 30000);
 
       // Stage to canvas if reasonably sized (< 3MB)
       if (blob.size < 3 * 1024 * 1024) {
@@ -146,10 +103,11 @@ export const BrowserMediaProcessor: React.FC<BrowserMediaProcessorProps> = ({
         reader.readAsDataURL(blob);
       }
 
-      setStatusNote(`Exported ${(blob.size / 1024).toFixed(0)} KB trimmed WebM clip.`);
+      setStatusNote(`Exported ${(blob.size / 1024).toFixed(0)} KB ${extension.toUpperCase()} clip · ${audio ? 'audio track included' : 'video only, no audio track'}.`);
     } catch (err: any) {
       setStatusNote(err?.message || 'Unable to transcode cross-origin media; load a local file or same-origin video.');
     } finally {
+      exportController.current = null;
       setProcessing(false);
     }
   };
@@ -167,14 +125,14 @@ export const BrowserMediaProcessor: React.FC<BrowserMediaProcessorProps> = ({
             <Film className="w-4 h-4 text-[#2E6F4E]" /> Browser Media Trimmer &amp; Keyframe Capture
           </div>
           <div className={`text-[11px] mt-0.5 ${mutedCls}`}>
-            Process local MP4, WebM, or MOV files directly in-browser without desktop FFmpeg.
+            Export locally in real time. Browsers without audio capture export silent video.
           </div>
         </div>
         <div>
           <input ref={fileRef} type="file" accept="video/*" className="hidden" onChange={handleUploadFile} />
           <button
             type="button"
-            onClick={() => fileRef.current?.click()}
+            disabled={processing} onClick={() => fileRef.current?.click()}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium ${
               darkMode ? 'border-white/12 bg-white/[0.03] hover:bg-white/[0.08]' : 'border-black/12 bg-white hover:bg-black/[0.04]'
             }`}
@@ -188,7 +146,7 @@ export const BrowserMediaProcessor: React.FC<BrowserMediaProcessorProps> = ({
         <div className="flex flex-wrap gap-1.5">
           {videoNodes.map((n) => (
             <button
-              key={n.id}
+              key={n.id} disabled={processing}
               type="button"
               onClick={() => {
                 setSelectedSourceUrl(n.mediaUrl || '');
@@ -211,7 +169,8 @@ export const BrowserMediaProcessor: React.FC<BrowserMediaProcessorProps> = ({
           <video
             ref={videoRef}
             src={selectedSourceUrl}
-            controls
+            controls={!processing}
+            playsInline
             aria-label={sourceName || 'Media preview video'}
             title={sourceName || 'Media preview video'}
             crossOrigin="anonymous"
@@ -231,7 +190,7 @@ export const BrowserMediaProcessor: React.FC<BrowserMediaProcessorProps> = ({
             <label className="space-y-1 block">
               <span className={mutedCls}>Trim Start (sec)</span>
               <input
-                type="number"
+                type="number" disabled={processing}
                 min={0}
                 max={Math.max(0, trimEnd - 0.2)}
                 step={0.1}
@@ -243,7 +202,7 @@ export const BrowserMediaProcessor: React.FC<BrowserMediaProcessorProps> = ({
             <label className="space-y-1 block">
               <span className={mutedCls}>Trim End (sec)</span>
               <input
-                type="number"
+                type="number" disabled={processing}
                 min={Math.min(durationSec, trimStart + 0.2)}
                 max={durationSec || 600}
                 step={0.1}
@@ -273,8 +232,9 @@ export const BrowserMediaProcessor: React.FC<BrowserMediaProcessorProps> = ({
               className="inline-flex items-center gap-1.5 rounded-md bg-[#2E6F4E] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#24593E] disabled:opacity-50"
             >
               {processing ? <Scissors className="w-3.5 h-3.5 animate-pulse" /> : <Download className="w-3.5 h-3.5" />}
-              {processing ? 'Trimming Clip...' : 'Export Trimmed WebM'}
+              {processing ? 'Trimming Clip...' : 'Export trimmed clip'}
             </button>
+            {processing && <button type="button" onClick={() => exportController.current?.abort()}>Cancel export</button>}
           </div>
         </div>
       ) : (

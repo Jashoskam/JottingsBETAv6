@@ -469,6 +469,7 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
                 >
                   <span>Sign In to Workspace</span>
                 </button>
+                <a href="/labs" className="inline-flex items-center min-h-11 text-sm underline underline-offset-4">Open JottingLabs</a>
                 <a href="/tools/markdown" className="inline-flex items-center min-h-11 text-sm underline underline-offset-4">Free tools</a>
                 <p className="w-full text-xs opacity-75">Guest notes stay in this browser. Export a backup before clearing site data.</p>
                 {/* UNDER PRODUCTION (HIDDEN): Explore Live CTA gated by LIVE_PUBLISHING_ENABLED */}

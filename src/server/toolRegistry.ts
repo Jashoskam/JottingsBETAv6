@@ -1,10 +1,10 @@
+import {referenceText,validateGenerated} from './artifactFlow';
 import { fetchPinnedPublicUrl, parsePublicUrl } from './publicHttp';
 import { readBoundedJson } from './productionRuntime';
 import { stateDirectory } from './stateDirectory';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
 import { GoogleGenAI } from '@google/genai';
 import type {
   BrandKitConfig,
@@ -267,7 +267,7 @@ export function listAllRegisteredTools(options?: {
   hasGeminiKey?: boolean;
   hasFfmpeg?: boolean;
 }): ToolDescriptor[] {
-  const bridgeReady = Boolean(options?.bridgeConnected);
+  const bridgeReady = process.env.NODE_ENV !== 'production' && Boolean(options?.bridgeConnected);
   const installedSet = new Set((options?.bridgeApps || []).map((s) => s.toLowerCase()));
   const hasGemini = options?.hasGeminiKey ?? Boolean((process.env.GEMINI_API_KEY || '').trim());
 
@@ -349,19 +349,18 @@ export function listAllRegisteredTools(options?: {
       source: 'native',
     },
     {
-      id: 'media.ffmpeg_process',
-      name: 'Process Audio/Video Media (FFmpeg)',
-      description: 'Inspects duration/streams or extracts preview frames and clips using local FFmpeg.',
+      id: 'media.plan_cutdown',
+      name: 'Create a video edit plan',
+      description: 'Write an editable timeline document using project annotations. No video is rendered.',
       category: 'media',
-      inputSchema: { type: 'object', properties: { action: { type: 'string' }, inputPath: { type: 'string' } } },
+      inputSchema: { type: 'object', properties: { aspect: { type: 'string' }, prompt: { type: 'string' } } },
       outputSchema: { type: 'object' },
-      requiredPermissions: ['execute', 'read', 'write'],
+      requiredPermissions: ['read', 'write'],
       supportedOS: ['darwin', 'win32', 'linux'],
-      appDependencies: ['ffmpeg'],
+      appDependencies: [],
       timeoutMs: 60000,
       riskLevel: 'moderate',
-      availability: options?.hasFfmpeg === false ? 'unavailable' : 'available',
-      unavailableReason: options?.hasFfmpeg === false ? 'FFmpeg binary not detected on host PATH.' : undefined,
+      availability: 'available',
       source: 'native',
     },
     {
@@ -476,6 +475,7 @@ export interface ToolExecutionContext {
   model?: string;
   nodes: StudioCanvasNode[];
   artifacts: StudioArtifact[];
+  parents?: StudioArtifact[];
   selectedNodeIds: string[];
   brandKit?: BrandKitConfig | null;
   memoriesSummary: string;
@@ -581,7 +581,7 @@ export async function executeRegisteredTool(
       messages: [
         {
           role: 'user',
-          text: `${prompt}\n${ctx.annotationsContext ? `\nVisual Annotations Context:\n${ctx.annotationsContext}` : ''}`,
+          text: `${prompt}${referenceText(ctx.parents || [])}\n${ctx.annotationsContext ? `\nVisual Annotations Context:\n${ctx.annotationsContext}` : ''}`,
         },
       ],
       bridgeUrl: ctx.bridgeUrl,
@@ -596,6 +596,7 @@ export async function executeRegisteredTool(
       .replace(/\n?```$/i, '')
       .trim();
 
+    validateGenerated(cleanedContent, kind);
     const artifactId = `art-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const resolvedArtifactKind: StudioArtifact['kind'] =
       kind === 'svg'
@@ -798,33 +799,12 @@ export async function executeRegisteredTool(
   }
 
   if (toolId === 'media.ffmpeg_process') {
-    const versionOut = await new Promise<string>((resolve, reject) => {
-      execFile('ffmpeg', ['-version'], { timeout: 3000 }, (err, stdout) => {
-        if (err) reject(err);
-        else resolve(String(stdout || '').split('\n')[0] || 'ffmpeg');
-      });
-    }).catch(() => null);
-
-    if (versionOut) {
-      appendToolAuditLog({
-        actor,
-        toolId,
-        capability: 'execute',
-        riskLevel: 'moderate',
-        decision: 'allowed',
-        target: ctx.projectId,
-        summary: `Verified local FFmpeg binary (${versionOut}).`,
-      });
-      return {
-        ok: true,
-        output: { ffmpegVersion: versionOut, status: 'ready', executionMode: 'native_ffmpeg' },
-      };
-    }
-
-    // Plug-and-play browser fallback: synthesize an editable EDL & cutdown spec onto the canvas
+    return { ok: false, output: {}, error: 'This legacy step cannot render video. Use Browser Media Lab to trim a clip or media.plan_cutdown for a timeline.' };
+  }
+  if (toolId === 'media.plan_cutdown') {
     const now = new Date().toISOString();
     const aspect = String(inputs.aspect || inputs.targetAspect || '16:9 + 9:16');
-    const workflowLabel = String(inputs.workflowName || 'Video Edit & Cutdown');
+    const workflowLabel = String(inputs.workflowName || inputs.prompt || 'Video Edit & Cutdown');
     const completion = await runUniversalCompletion({
       providerId: ctx.providerId,
       model: ctx.model,
@@ -841,14 +821,15 @@ export async function executeRegisteredTool(
       signal: ctx.signal,
     });
 
-    const edlContent = `> **Browser Timeline Spec Mode** — Local \`ffmpeg\` binary was not detected on this host. Connect Local Bridge or install FFmpeg to transcode MP4 files automatically.\n\n${completion.text.trim()}`;
+    if (!completion.text.trim()) return {ok:false, output:{}, error:'No timeline was returned.'};
+    const edlContent = `> **Edit plan** — No video has been rendered. Use Browser Media Lab for local cuts.\n\n${completion.text.trim()}`;
     const artId = `art-edl-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     const artifact: StudioArtifact = {
       id: artId,
       projectId: ctx.projectId,
       title: `Cutdown EDL Spec (${aspect}).md`,
       kind: 'document',
-      sourceApplication: 'JottingLabs Timeline Spec (FFmpeg Fallback)',
+      sourceApplication: 'JottingLabs Edit Plan',
       mimeType: 'text/markdown',
       version: 1,
       editableNativeFormat: true,
@@ -891,14 +872,14 @@ export async function executeRegisteredTool(
       riskLevel: 'safe',
       decision: 'allowed',
       target: artId,
-      summary: `FFmpeg absent; created browser-editable EDL & cutdown spec "${artifact.title}".`,
+      summary: `Created browser-editable EDL & cutdown spec "${artifact.title}".`,
     });
 
     return {
       ok: true,
       output: {
-        executionMode: 'browser_edl_spec_fallback',
-        note: 'Local FFmpeg not installed; generated editable EDL & FFmpeg command spec on canvas.',
+        executionMode: 'timeline_document',
+        note: 'Timeline document created. No media rendered.',
         artifactId: artId,
         nodeId: node.id,
       },
@@ -909,7 +890,10 @@ export async function executeRegisteredTool(
 
   // Bridge tools
   if (toolId.startsWith('bridge.')) {
-    if (!ctx.bridgeUrl || !ctx.bridgeToken) {
+    if (process.env.NODE_ENV === 'production' || !ctx.bridgeUrl || !ctx.bridgeToken) {
+      if (toolId !== 'bridge.blender_run' || inputs.previewOnly !== true) {
+        return {ok:false, output:{}, error:'This action requires a paired device running the Local Bridge. No external app was controlled.'};
+      }
       // Plug-and-play browser 3D fallback for bridge.blender_run: build interactive Three.js scene spec + Blender bpy script
       if (toolId === 'bridge.blender_run') {
         const subject = String(inputs.subject || inputs.sceneName || inputs.prompt || 'Studio 3D Concept');

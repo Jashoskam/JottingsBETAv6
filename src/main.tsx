@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { lazy, Suspense } from 'react';
 import { toolFor } from './lib/publicTools';
+const LocalLabs = lazy(() => import('./components/LocalLabs'));
 const App = lazy(() => import('./App.tsx'));
 const PublicTool = lazy(() => import('./components/PublicTool'));
 const tool = toolFor(window.location.pathname);
@@ -24,7 +25,7 @@ if (rootElement) {
       <ThemeProvider>
         <ErrorBoundary fallbackTitle="Workspace Initialization Error">
           <Suspense fallback={<p role="status">Opening Jottings…</p>}>
-            {tool ? <PublicTool tool={tool}/> : <App />}
+            {window.location.pathname.replace(/\/$/, "") === "/labs" ? <LocalLabs/> : tool ? <PublicTool tool={tool}/> : <App />}
           </Suspense>
         </ErrorBoundary>
       </ThemeProvider>

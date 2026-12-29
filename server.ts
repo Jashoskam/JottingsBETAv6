@@ -224,7 +224,8 @@ app.use(
         objectSrc: ["'none'"],
         baseUri: ["'self'"],
         upgradeInsecureRequests: null,
-        frameAncestors: [
+        formAction: ["'self'"],
+        frameAncestors: process.env.NODE_ENV === 'production' ? ["'self'"] : [
           "'self'",
           "https://aistudio.google.com",
           "https://*.google.com",

@@ -2015,7 +2015,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
             <button
               type="button"
               onClick={onOpenJottingLabs}
-              className="hidden md:flex items-center gap-1 h-[24px] px-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold transition-all active:scale-95 cursor-pointer shrink-0"
+              className="flex items-center gap-1 h-[24px] px-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold transition-all active:scale-95 cursor-pointer shrink-0"
               title="Open JottingLabs — Infinite Canvas & Universal Tool Creator (/jottinglabs)"
               aria-label="Open JottingLabs Studio"
             >

@@ -72,15 +72,6 @@ interface RegisterStudioRoutesOptions {
   isDeveloperAccount: (email?: string | null) => boolean;
 }
 
-async function detectFfmpegInstalled(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const checker = process.platform === 'win32' ? 'where' : 'which';
-    execFile(checker, ['ffmpeg'], { timeout: 1500 }, (err, out) => {
-      resolve(!err && Boolean(out && out.trim().length > 0));
-    });
-  });
-}
-
 export function registerStudioRoutes(app: Express, options: RegisterStudioRoutesOptions): void {
   const { requireAuth } = options;
 
@@ -1465,12 +1456,10 @@ except Exception:
 
   app.post('/api/studio/media/estimate', studioAuth, async (req, res) => {
     const kind = req.body?.kind === 'audio' || req.body?.kind === 'video' ? req.body.kind : 'image';
-    const hasFfmpeg = await detectFfmpegInstalled();
     const estimate = estimateCreativeMediaCost({
       kind,
       aspectRatio: typeof req.body?.aspectRatio === 'string' ? req.body.aspectRatio : undefined,
       hasElevenLabsKey: Boolean(req.body?.elevenlabsApiKey),
-      hasFfmpeg,
     });
     return res.json({ estimate });
   });
@@ -1478,7 +1467,7 @@ except Exception:
   app.post('/api/studio/media/generate', studioAuth, async (req: StudioAuthRequest, res) => {
     const kind = req.body?.kind === 'audio' || req.body?.kind === 'video' ? req.body.kind : 'image';
     const prompt = String(req.body?.prompt || '').trim();
-    const confirmedCost = Boolean(req.body?.confirmedCost);
+    const confirmedCost = req.body?.confirmedCost === true;
     const projectId = String(req.body?.projectId || '');
 
     if (!prompt) return res.status(400).json({ error: 'Prompt is required for media generation.' });
@@ -1598,7 +1587,7 @@ except Exception:
       }
 
       return res.status(400).json({
-        error: 'Video assembly uses the agent FFmpeg tool (`media.ffmpeg_assemble`) with existing canvas frames or Premiere/Resolve adapters.',
+        error: 'Server video assembly is unavailable. Use Browser Media Lab to trim a local clip.',
       });
     } catch (err: any) {
       return res.status(502).json({ error: err?.message || 'Media generation failed.' });
@@ -1717,7 +1706,8 @@ except Exception:
 
   app.post('/api/agent/runs/:runId/approve', studioAuth, (req, res) => {
     const taskId = String(req.body?.taskId || '');
-    const approved = Boolean(req.body?.approved);
+    if (typeof req.body?.approved !== 'boolean') return res.status(400).json({error:'An explicit boolean approval is required.'});
+    const approved = req.body.approved;
     if (!taskId) return res.status(400).json({ error: 'taskId is required.' });
     const run = agentOrchestrator.resolveApproval(String(req.params.runId), taskId, approved);
     if (!run) return res.status(404).json({ error: 'Agent run not found.' });

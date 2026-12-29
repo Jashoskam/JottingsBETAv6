@@ -120,6 +120,7 @@ export const StudioTopBar: React.FC<StudioTopBarProps> = ({
           </button>
         )}
 
+        <a href="/labs" className="text-xs underline">Local studio</a>
         <AppLogo variant="icon" size="sm" theme={darkMode ? 'dark' : 'light'} />
 
         <div className="h-4 w-px bg-current opacity-15" />

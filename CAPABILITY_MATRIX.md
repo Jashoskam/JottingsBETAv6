@@ -1,48 +1,29 @@
-# JottingLabs Capability Matrix (Honest & Verifiable)
+# JottingLabs execution audit
 
-Every integration in JottingLabs reports its real runtime status (`available`, `bridge_required`, `plugin_required`, `auth_required`, or `unavailable`) and never fabricates execution results.
+Reviewed 29 December 2026. A registered tool or a passing plan check does not prove an external application completed an action.
 
-## 1. AI Model Providers
+| Area | Evidence in this build | What remains |
+| --- | --- | --- |
+| [Local studio](docs/LOCAL_LABS.md) | Independent guest route, project import/export, SVGs, price calculator, explicit Ollama draft review, cut lists and real-time video recorder. | Browser playback, native script execution, device and live model tests pending. |
+| Developer access | The production server disables Studio when durable state is off. Studio routes require a developer and the configured owner. | Separate tenant storage, permission tests and migration before general access. |
+| Canvas | Studio components include an infinite board, annotations, previews and artifact history. Local project tests exercise version restoration. | Device tests with large projects, concurrent edits and recovery. |
+| Planning | 16 built-in plans resolve to registered tools. Validation rejects cycles, unknown tools, duplicate IDs and missing dependencies. | Prove each complete workflow against a real project. Generated text steps now receive bounded excerpts from direct generation parents in this run. Other tool types still need typed bindings and format checks. |
+| Approval and recovery | Pending approvals require a boolean decision. Denials no longer count as success. Automatic retries are limited to read-only tasks. | Persistent job leases, verified cancellation in each adapter, cost reconciliation and explicit resume after interruptions. |
+| AI and brand | Provider clients, memory retrieval and deterministic brand checks exist. | Validate model IDs, key availability, spend, response quality and brand accuracy with live providers. |
+| Video | Media Lab can request a browser frame capture or clip export. It reports audio-track availability. The agent creates a timeline document. The former FFmpeg version probe has been removed. | Run fixture exports and verify duration, frames and audio in target browsers. Local studio implements sequential clips with captions and an audio bus. No server encoding, multi-track assembly or automatic Premiere/Resolve export is certified. |
+| Blender | A browser preview is separate from execution. Blender requests need the local bridge. Local telemetry uses a simulated bpy environment. | Prove a real Blender run with a saved scene, mesh and rendered frame. |
+| Connected apps | Adapter files exist in adapters/blender, adapters/creative, adapters/figma and adapters/photoshop. Hosted code cannot control a local machine by default. | Pair devices explicitly. Check per-app permissions, adapter versions and returned native files. Record a round trip before marking an app supported. |
+| Website and tool creation | Artifact generation and preview are separate from compilation and deployment. | Add sandboxed build logs, project tests, preview isolation, dependency manifests, rollback and user-approved deployment. |
 
-| Provider | Auth / Transport | Capabilities | Current Container / Default Behavior |
-| :--- | :--- | :--- | :--- |
-| **Google Gemini** (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`) | Server `GEMINI_API_KEY` via `@google/genai` `ai.interactions.create()` | Streaming, structured JSON schemas, multimodal images, cancellation | Active when `GEMINI_API_KEY` env var is set; reports missing key clearly otherwise |
-| **ChatGPT Codex CLI** | Official `codex` CLI authenticated locally | Subscription-backed code/creative CLI execution | Requires `codex` installed locally (or via paired Local Bridge); reports unavailable if missing |
-| **Claude Code CLI** | Official `claude` CLI authenticated locally | Subscription-backed CLI execution | Requires `claude` installed locally (or via paired Local Bridge); reports unavailable if missing |
-| **Ollama** | Local loopback HTTP (`127.0.0.1:11434`) | Local model list, streaming chat, multimodal vision | Probed live; unavailable until local Ollama daemon runs |
-| **Local OpenAI (MLX / llama.cpp / LM Studio)** | Local loopback OpenAI `/v1` (`127.0.0.1:1234/v1`) | Local quantized inference & streaming | Probed live; unavailable until local server runs |
-| **OpenAI / Anthropic Official APIs** | User-supplied Bearer/`x-api-key` | Streaming, structured JSON, 429 rate-limit detection | Requires user API key supplied in session |
+## First end-to-end benchmark
 
-## 2. Application & Tool Adapters
+Start from a short product brief, brand colors and two owned video clips. Create a plan with dependencies and an estimated cost. Produce an editable landing page and a two-shot teaser. Change one color, rerun only the affected outputs, then revert. Show the original sources, each tool invocation, actual files, output checks, elapsed time and costs.
 
-| Application / Tool | Mechanism | What Works Immediately vs Requirements |
-| :--- | :--- | :--- |
-| **Workspace Docs / Code / SVG / HTML / Sheets / Slides** | Native JottingLabs backend & canvas | Immediately executable with full version history & Brand Kit validation |
-| **Three.js 3D Preview (`Artifact3dViewer`)** | Client WebGL `GLTFLoader` + `RoomEnvironment` | Renders real `.glb`/`.gltf` meshes & procedural scene specs natively in browser |
-| **FFmpeg Video Assembly (`media.ffmpeg_assemble`)** | Server / Bridge `ffmpeg` CLI | Real video assembly when `ffmpeg` binary is present (`/usr/bin/ffmpeg` verified on host) |
-| **Gemini Image Generation (`media.generate_image`)** | Server `gemini-3.1-flash-lite-image` | Generates real PNG/WebP images after explicit user cost/credit confirmation |
-| **ElevenLabs Voiceover** | User ElevenLabs API key | Generates real MP3 narration after explicit cost confirmation |
-| **Blender** | `adapters/blender/execute_scene.py` & add-on | Generates `.blend`, `.glb`, `.png` via Local Bridge; fails honestly if Blender is not installed |
-| **Figma** | `adapters/figma/manifest.json` + `code.ts` | Plugin creates real frames, styles, SVGs, exports inside Figma Desktop |
-| **Adobe Photoshop** | `adapters/photoshop/manifest.json` + `index.js` | Real UXP v5 `batchPlay` layers/text/groups/resize when plugin is loaded |
-| **Illustrator / After Effects / Premiere Pro / DaVinci Resolve** | `adapters/creative/*` ExtendScript & Python | Requires native desktop application + Local Bridge (`app_control`) |
-| **Notion / Linear / Slack / GitHub / Google Drive / Vercel / Frame.io / Are.na** | Official OAuth / API tokens / HTTPS or stdio MCP | Connects via MCP Manager or scoped OAuth; never scrapes cookies |
-| **Computer-Use Fallback** | `bridge/computerUse.ts` (`screencapture`, `osascript`, UIA, `wmctrl`) | Requires Local Bridge `app_control` toggle + OS accessibility/screen-recording consent |
+A pass requires the page to build in isolation and the teaser to play with the requested duration and audio. Deny one paid step and disconnect one app. Both failures must leave existing work intact and explain how to resume. Repeat on a second project and verify that no project data crosses the boundary.
 
-## Production execution policy (hardening update)
+## Build order
 
-- Hosted C/C++/Python/JavaScript execution is delegated to an authenticated HTTPS worker only; configure `CODE_RUNNER_SANDBOX_URL` and `CODE_RUNNER_SANDBOX_TOKEN`. Worker isolation must be independently verified.
-- Hosted interactive terminal requests use batch execution with pre-supplied stdin, not live shell input. Unsupported languages return an explicit error.
-- Local CLI and loopback inference are not run on the production web host; use the user's local runtime. Blender Python host telemetry is disabled in production.
-- An API key marked configured is not a connectivity verification.
-
-### Hosted workspace management
-The current file-backed Studio and CMS consoles are single-owner in production. Configure the verified developer's Supabase UUID as `STUDIO_OWNER_USER_ID`; other developer accounts are denied. Public content delivery and ordinary authenticated note workspaces remain separate. Full multi-tenant Studio and CMS persistence require migration and isolation tests.
-
-### Phase 3 (source implementation, live integration pending)
-- Redis distributed endpoint/IP/account rate limiting: implemented via Redis REST, requires hosting secrets.
-- Paid cloud storage/free device-only: protected entitlement and RLS migration; free guest mode remains account-free.
-- Usage query aggregation, comment batch reconciliation, in-flight request deduplication: implemented.
-- Device vault archival on account switch: implemented, browser integration verification pending.
-
-**Phase 4 decision:** Redis is optional for a single web process. Use the default in-memory rate limiters and keep the database aggregation/batching work; distributed counters become relevant if/when multiple replicas are deployed. See the Phase 4 correction audit in PRODUCTION_READINESS.md for the prioritized local durability and cloud correctness gaps.
+1. Isolate each owner's project records and artifacts. Add integration fixtures for two users and a disconnected provider.
+2. Define typed inputs and outputs for every task. Verify byte length, format and project ownership before marking files complete.
+3. Implement one real design round trip and one local video pipeline. Expose their permissions, previews, logs and recovery actions on the board.
+4. Add isolated code preview, tests and version comparisons. Expand adapters only after their round-trip tests pass.
