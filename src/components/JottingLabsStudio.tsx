@@ -436,12 +436,15 @@ export const JottingLabsStudio: React.FC<JottingLabsStudioProps> = ({
           return;
         }
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const hosted = window.location.protocol === 'jottings:' ? await window.jottingDesktop?.getHostedApiOrigin?.() : null;
+        if (!alive || (window.location.protocol === 'jottings:' && !hosted)) { setWsConnected(false); return; }
+        const wsOrigin = hosted ? hosted.replace(/^https:/, 'wss:') : `${proto}//${window.location.host}`;
         const userEmail = sessionData?.session?.user?.email || '';
         const userName =
           sessionData?.session?.user?.user_metadata?.full_name ||
           (userEmail ? userEmail.split('@')[0] : 'Developer');
         const ws = new WebSocket(
-          `${proto}//${window.location.host}/ws/studio?projectId=${encodeURIComponent(wsRoomId)}&name=${encodeURIComponent(String(userName))}&role=owner&token=${encodeURIComponent(accessToken)}`
+          `${wsOrigin}/ws/studio?projectId=${encodeURIComponent(wsRoomId)}&name=${encodeURIComponent(String(userName))}&role=owner&token=${encodeURIComponent(accessToken)}`
         );
 
         ws.onopen = () => {

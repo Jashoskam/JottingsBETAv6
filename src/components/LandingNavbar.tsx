@@ -405,7 +405,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
       ref={headerRef}
       data-topbar="true"
       data-slate-copy-ignore="true"
-      className={`fixed top-0 inset-x-0 z-50 h-[60px] transition-colors duration-200 ${
+      className={`fixed top-0 inset-x-0 z-50 h-[calc(60px+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] transition-colors duration-200 ${
         isScrolled || openDropdown !== null
           ? isLight
             ? 'bg-white/95 backdrop-blur-md border-b border-slate-200/80'
@@ -415,7 +415,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
           : 'bg-[#030714]/75 backdrop-blur-md border-b border-transparent'
       }`}
     >
-      <div className="relative max-w-[1140px] mx-auto h-full px-6 sm:px-10 lg:px-12 flex items-center justify-between gap-6">
+      <div className="relative max-w-[1140px] mx-auto h-full px-4 sm:px-10 lg:px-12 flex items-center justify-between gap-2 md:gap-6">
         {/* Left Cluster: Compact Wordmark + Nav Links (exact ElevenLabs proportion) */}
         <div className="flex items-center gap-7 min-w-0">
           <a
@@ -424,7 +424,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
             aria-label="JottingLabs by UNISON"
             className="flex items-center whitespace-nowrap shrink-0"
           >
-            <AppLogo variant="wordmark" size="sm" />
+            <AppLogo variant="wordmark" size="sm" className="max-sm:max-w-[45vw]" />
           </a>
 
           <nav
@@ -505,7 +505,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
             onClick={(e) => toggleTheme(e)}
             aria-label={isLight ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
             title={isLight ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
-            className="w-[34px] h-[34px] rounded-full border border-slate-200 dark:border-white/[0.15] bg-white dark:bg-white/[0.05] hover:bg-slate-100 dark:hover:bg-white/[0.11] text-slate-700 dark:text-slate-200 flex items-center justify-center transition-all active:scale-90 cursor-pointer shrink-0"
+            className="max-md:w-11 max-md:h-11 w-[34px] h-[34px] rounded-full border border-slate-200 dark:border-white/[0.15] bg-white dark:bg-white/[0.05] hover:bg-slate-100 dark:hover:bg-white/[0.11] text-slate-700 dark:text-slate-200 flex items-center justify-center transition-all active:scale-90 cursor-pointer shrink-0"
           >
             {isLight ? (
               <Moon key="nav-moon" className="w-3.5 h-3.5 text-indigo-600 theme-icon-pop" />
@@ -526,7 +526,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
             type="button"
             onClick={() => runAction(() => onGetStarted('signup', 'free'))}
             data-keep-light-btn="true"
-            className="inline-flex items-center justify-center h-[34px] px-4 rounded-full bg-slate-950 dark:bg-white hover:bg-slate-800 dark:hover:bg-slate-100 text-[13px] font-medium text-white dark:text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer leading-none"
+            className="hidden sm:inline-flex items-center justify-center h-[34px] px-4 rounded-full bg-slate-950 dark:bg-white hover:bg-slate-800 dark:hover:bg-slate-100 text-[13px] font-medium text-white dark:text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer leading-none"
           >
             Get started
           </button>
@@ -535,8 +535,9 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
           <button
             type="button"
             onClick={() => setMobileMenuOpen((v) => !v)}
+            aria-expanded={mobileMenuOpen}
             aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
-            className="md:hidden w-[34px] h-[34px] rounded-full border border-slate-200 dark:border-white/[0.15] bg-white dark:bg-white/[0.05] text-slate-800 dark:text-white flex items-center justify-center cursor-pointer shrink-0"
+            className="md:hidden w-11 h-11 rounded-full border border-slate-200 dark:border-white/[0.15] bg-white dark:bg-white/[0.05] text-slate-800 dark:text-white flex items-center justify-center cursor-pointer shrink-0"
           >
             {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
           </button>
@@ -642,7 +643,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
             animate={{ opacity: 1, y: 0 }}
             exit={rm ? undefined : { opacity: 0, y: -6 }}
             transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-            className="md:hidden border-b border-slate-200 dark:border-white/[0.1] bg-white/98 dark:bg-[#080B14]/98 backdrop-blur-xl px-6 py-5 shadow-xl"
+            className="md:hidden max-h-[calc(100dvh-60px-env(safe-area-inset-top))] overflow-y-auto overscroll-contain pb-[max(1.25rem,env(safe-area-inset-bottom))] border-b border-slate-200 dark:border-white/[0.1] bg-white/98 dark:bg-[#080B14]/98 backdrop-blur-xl px-6 pt-5 shadow-xl"
           >
             <div className="flex flex-col gap-1.5 text-sm font-medium">
               <button

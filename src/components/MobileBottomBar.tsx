@@ -65,7 +65,8 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({
           onClick={() => setIsMoreOpen(false)}
         >
           <div
-            className="w-full rounded-t-2xl border-t border-slate-200 dark:border-white/[0.12] bg-white dark:bg-[#11141e] text-slate-900 dark:text-slate-100 shadow-2xl pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-2.5 px-4 space-y-3"
+            role="dialog" aria-modal="true" aria-label="Workspace tools"
+            className="w-full max-h-[calc(100dvh-1rem-env(safe-area-inset-top))] overflow-y-auto overscroll-contain rounded-t-2xl border-t border-slate-200 dark:border-white/[0.12] bg-white dark:bg-[#11141e] text-slate-900 dark:text-slate-100 shadow-2xl pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-2.5 px-4 space-y-3"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Drag Handle & Header */}
@@ -79,7 +80,7 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({
                   type="button"
                   onClick={() => setIsMoreOpen(false)}
                   aria-label="Close workspace tools"
-                  className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
+                  className="p-3.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -272,6 +273,7 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({
 
           <button
             type="button"
+            aria-expanded={isMoreOpen}
             onClick={() => setIsMoreOpen((v) => !v)}
             className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl transition-colors cursor-pointer ${
               isMoreOpen

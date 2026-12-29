@@ -241,7 +241,7 @@ export const LocalVaultModal: React.FC<LocalVaultModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#080C15] text-slate-900 dark:text-slate-100 shadow-2xl overflow-hidden"
+        className="flex max-h-[calc(100dvh-2rem)] flex-col w-full max-w-lg rounded-2xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#080C15] text-slate-900 dark:text-slate-100 shadow-2xl overflow-hidden"
       >
         {/* Minimal Header */}
         <div className="px-6 pt-5 pb-4 flex items-start justify-between gap-4">
@@ -265,7 +265,7 @@ export const LocalVaultModal: React.FC<LocalVaultModalProps> = ({
           </button>
         </div>
 
-        <div className="max-h-[78vh] overflow-y-auto divide-y divide-slate-200/80 dark:divide-white/[0.07]">
+        <div className="min-h-0 max-h-[78dvh] overflow-y-auto overscroll-contain divide-y divide-slate-200/80 dark:divide-white/[0.07]">
           {/* Section 1: Storage Location (Flat, Unboxed) */}
           <div className="px-6 py-5 space-y-4">
             <div className="flex items-start justify-between gap-4">
