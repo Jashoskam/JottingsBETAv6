@@ -274,7 +274,7 @@ export function useInteractiveCodeRunner({
       const startTime = Date.now();
       let accumStdout = '';
       let accumStderr = '';
-      let finalExitCode = 0;
+      let finalExitCode = 1; // A disconnected or incomplete stream must not look successful.
       let finalDiagnostics: CompilerDiagnostic[] = [];
       let finalMemoryReport: MemoryProfileReport | undefined;
       let finalSections:
@@ -349,6 +349,7 @@ export function useInteractiveCodeRunner({
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
+            let receivedExit = false;
 
             while (true) {
               const { value, done } = await reader.read();
@@ -412,7 +413,8 @@ export function useInteractiveCodeRunner({
                       )
                     );
                   } else if (evt.type === 'exit') {
-                    finalExitCode = evt.exitCode ?? 0;
+                    receivedExit = true;
+                    finalExitCode = Number.isInteger(evt.exitCode) ? evt.exitCode : 1;
                     finalTime =
                       evt.executionTime ||
                       `${((Date.now() - startTime) / 1000).toFixed(2)}s`;
@@ -429,6 +431,10 @@ export function useInteractiveCodeRunner({
 
                 boundary = buffer.indexOf('\n\n');
               }
+            }
+            if (!receivedExit) {
+              accumStderr += '\nExecution stream closed before a result was received.';
+              appendChunkToEntry(entryId, { kind: 'stderr', text: '\nExecution stream closed before a result was received.' });
             }
           }
         }
