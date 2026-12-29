@@ -1,3 +1,6 @@
+import {inputsForStep} from './artifactFlow';
+import { validatePlan } from '../lib/agent/validatePlan';
+import { stateDirectory } from './stateDirectory';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,7 +17,7 @@ import type {
 import { runUniversalCompletion } from './providerLayer';
 import { executeRegisteredTool, listAllRegisteredTools, wrapUntrustedToolOutput } from './toolRegistry';
 
-const AGENT_STORE_DIR = path.join(process.cwd(), '.jottinglabs-agent');
+const AGENT_STORE_DIR = stateDirectory('.jottinglabs-agent');
 const RUNS_FILE = path.join(AGENT_STORE_DIR, 'runs.json');
 
 interface RuntimeRunControls {
@@ -33,7 +36,7 @@ class AgentOrchestrator extends EventEmitter {
     if (this.loaded) return;
     this.loaded = true;
     try {
-      fs.mkdirSync(AGENT_STORE_DIR, { recursive: true });
+      fs.mkdirSync(AGENT_STORE_DIR, { recursive: true, mode: 0o700 });
       if (fs.existsSync(RUNS_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(RUNS_FILE, 'utf8'));
         if (Array.isArray(parsed)) {
@@ -57,9 +60,11 @@ class AgentOrchestrator extends EventEmitter {
 
   private persist() {
     try {
-      fs.mkdirSync(AGENT_STORE_DIR, { recursive: true });
+      fs.mkdirSync(AGENT_STORE_DIR, { recursive: true, mode: 0o700 });
       const list = Array.from(this.runs.values()).slice(-60);
-      fs.writeFileSync(RUNS_FILE, JSON.stringify(list, null, 2), 'utf8');
+      const temp = RUNS_FILE + '.tmp';
+      fs.writeFileSync(temp, JSON.stringify(list, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(temp, RUNS_FILE);
     } catch {
       // ignore disk write issue
     }
@@ -136,7 +141,7 @@ class AgentOrchestrator extends EventEmitter {
     if (!run) return null;
     const ctrl = this.controls.get(runId);
     const task = run.tasks.find((t) => t.id === taskId);
-    if (!task) return run;
+    if (!task || task.status !== 'waiting_approval' || !ctrl?.approvalResolvers.has(taskId)) return run;
     task.approved = approved;
     if (!approved) {
       task.status = 'cancelled';
@@ -213,7 +218,11 @@ class AgentOrchestrator extends EventEmitter {
     this.emitEvent(runId, { type: 'run:created', run });
 
     // Execute planning + DAG execution asynchronously while streaming events
-    void this.executeLifecycle(run, ctrl, params);
+    // Give callers a chance to subscribe even if validation fails synchronously.
+    setImmediate(() => {
+      if (!ctrl.abortController.signal.aborted) void this.executeLifecycle(run, ctrl, params);
+      else this.controls.delete(run.id);
+    });
     return run;
   }
 
@@ -248,9 +257,7 @@ class AgentOrchestrator extends EventEmitter {
         }
         plannedTasks = params.workflowStepsOverride.map((step) => {
           const toolMeta = availableTools.find((t) => t.id === step.toolId);
-          const isBrowserBlenderFallback = step.toolId === 'bridge.blender_run' && !bridgeReady;
           const requiresApproval =
-            !isBrowserBlenderFallback &&
             (Boolean(step.requiresApproval) ||
               toolMeta?.riskLevel === 'privileged' ||
               toolMeta?.riskLevel === 'destructive' ||
@@ -262,7 +269,7 @@ class AgentOrchestrator extends EventEmitter {
             title: step.title,
             actionSummary: step.description,
             toolId: step.toolId,
-            dependencies: step.dependsOn.map((d) => idMap.get(d)!).filter(Boolean),
+            dependencies: step.dependsOn.map((d) => idMap.get(d) ?? ''),
             requiredCapabilities: toolMeta?.requiredPermissions || ['read'],
             inputs: step.inputs || { prompt: `${params.objective} — ${step.title}` },
             status: 'pending',
@@ -282,6 +289,20 @@ class AgentOrchestrator extends EventEmitter {
       if (ctrl.abortController.signal.aborted || run.status === 'cancelled') return;
 
       run.tasks = plannedTasks;
+      const toolIds = new Set(availableTools.map(tool => tool.id));
+      try {
+        validatePlan(plannedTasks, toolIds);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Invalid workflow';
+        const unknown = new Set(plannedTasks.filter(t => !toolIds.has(t.toolId)).map(t => t.id));
+        for (const task of plannedTasks) {
+          task.status = 'failed';
+          task.error = task.dependencies.some(id => unknown.has(id))
+            ? 'Blocked by an invalid upstream dependency.' : message;
+          task.completedAt = new Date().toISOString();
+        }
+        throw error;
+      }
       run.status = 'running';
       run.updatedAt = new Date().toISOString();
       this.emitEvent(run.id, { type: 'run:updated', run });
@@ -289,6 +310,7 @@ class AgentOrchestrator extends EventEmitter {
       // Mutable working copies as artifacts/nodes accumulate across dependent steps
       const workingNodes = [...params.nodes];
       const workingArtifacts = [...params.artifacts];
+      const stepOutputs = new Map<string,StudioArtifact[]>();
 
       // Dependency-aware parallel DAG loop
       while (true) {
@@ -324,7 +346,7 @@ class AgentOrchestrator extends EventEmitter {
 
         await Promise.all(
           readyTasks.map((task) =>
-            this.executeSingleTask(task, run, ctrl, params, workingNodes, workingArtifacts)
+            this.executeSingleTask(task, run, ctrl, params, workingNodes, workingArtifacts, stepOutputs)
           )
         );
       }
@@ -337,7 +359,7 @@ class AgentOrchestrator extends EventEmitter {
       if (anyFailed) {
         run.status = 'failed';
         run.error = run.tasks.find((t) => t.status === 'failed')?.error || 'One or more workflow tasks failed.';
-      } else if (anyCancelled && !run.tasks.some((t) => t.status === 'completed')) {
+      } else if (anyCancelled) {
         run.status = 'cancelled';
       } else {
         run.status = 'completed';
@@ -348,9 +370,11 @@ class AgentOrchestrator extends EventEmitter {
       run.updatedAt = run.completedAt;
 
       // Produce concise conversational summary using the active AI provider (or deterministic fallback if skipped)
-      if (params.skipSummaryAi) {
+      if (params.skipSummaryAi || anyCancelled || anyFailed) {
         const okCount = run.tasks.filter((t) => t.status === 'completed').length;
-        run.summary = anyFailed
+        run.summary = anyCancelled && !anyFailed
+          ? `Cancelled after ${okCount} of ${run.tasks.length} steps.`
+          : anyFailed
           ? `Stopped with errors (${okCount}/${run.tasks.length} steps completed): ${run.error}`
           : `Completed ${okCount} step(s) for "${params.objective}".`;
         this.emitEvent(run.id, { type: 'assistant:delta', runId: run.id, delta: run.summary });
@@ -391,7 +415,7 @@ class AgentOrchestrator extends EventEmitter {
       }
 
       this.emitEvent(run.id, {
-        type: run.status === 'failed' ? 'run:failed' : 'run:completed',
+        type: run.status === 'failed' ? 'run:failed' : run.status === 'cancelled' ? 'run:cancelled' : 'run:completed',
         run,
       });
     } catch (err: any) {
@@ -415,7 +439,8 @@ class AgentOrchestrator extends EventEmitter {
     ctrl: RuntimeRunControls,
     params: Parameters<AgentOrchestrator['startRun']>[0],
     workingNodes: StudioCanvasNode[],
-    workingArtifacts: StudioArtifact[]
+    workingArtifacts: StudioArtifact[],
+    stepOutputs: Map<string,StudioArtifact[]>
   ) {
     if (ctrl.abortController.signal.aborted) return;
 
@@ -440,7 +465,9 @@ class AgentOrchestrator extends EventEmitter {
     task.startedAt = new Date().toISOString();
     this.emitEvent(run.id, { type: 'task:updated', runId: run.id, task });
 
-    const maxAttempts = Math.max(1, (task.retryPolicy?.maxRetries ?? 1) + 1);
+    // Retrying a write or a paid generation may duplicate its effects.
+    const maxAttempts = task.requiredCapabilities.every(cap => cap === 'read')
+      ? Math.min(3, Math.max(1, (task.retryPolicy?.maxRetries ?? 1) + 1)) : 1;
     let lastError = 'Unknown tool failure';
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -453,11 +480,14 @@ class AgentOrchestrator extends EventEmitter {
       task.attempts = attempt;
 
       try {
-        const timeoutPromise = new Promise<never>((_res, rej) => {
-          const timer = setTimeout(() => rej(new Error(`Task timed out after ${task.timeoutMs}ms`)), task.timeoutMs);
-          ctrl.abortController.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+        const attemptSignal = AbortSignal.any([
+          ctrl.abortController.signal, AbortSignal.timeout(task.timeoutMs),
+        ]);
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          attemptSignal.addEventListener('abort', () => reject(attemptSignal.reason), { once: true });
         });
 
+        const parents = inputsForStep(task.dependencies, stepOutputs, params.projectId);
         const outcome = await Promise.race([
           executeRegisteredTool(task.toolId, task.inputs, {
             userEmail: params.userEmail,
@@ -466,6 +496,7 @@ class AgentOrchestrator extends EventEmitter {
             model: params.model,
             nodes: workingNodes,
             artifacts: workingArtifacts,
+            parents,
             selectedNodeIds: params.selectedNodeIds,
             brandKit: params.brandKit,
             memoriesSummary: params.memoriesSummary,
@@ -474,12 +505,24 @@ class AgentOrchestrator extends EventEmitter {
             bridgeToken: params.bridgeToken,
             apiKey: params.apiKey,
             baseUrl: params.baseUrl,
-            signal: ctrl.abortController.signal,
+            signal: attemptSignal,
           }),
           timeoutPromise,
         ]);
 
         if (outcome.ok) {
+          attemptSignal.throwIfAborted();
+          const files = outcome.createdArtifacts || [];
+          const ids = new Set(workingArtifacts.map(a => a.id));
+          for (const file of files) {
+            if (!file.id || ids.has(file.id) || file.projectId !== params.projectId) {
+              throw Error('Tool returned a duplicate or invalid project artifact.');
+            }
+            ids.add(file.id);
+            file.generationTaskId = task.id;
+            file.dependencyIds = [...new Set([...(file.dependencyIds || []), ...parents.map(a => a.id)])];
+          }
+          if (task.toolId === 'workspace.create_artifact') stepOutputs.set(task.id, files);
           task.outputs = outcome.output;
           task.status = 'completed';
           task.error = undefined;
@@ -512,6 +555,7 @@ class AgentOrchestrator extends EventEmitter {
       }
     }
 
+    if (ctrl.abortController.signal.aborted) return;
     task.status = 'failed';
     task.error = lastError;
     task.completedAt = new Date().toISOString();
@@ -583,9 +627,7 @@ Available tools:\n${toolBrief}`,
           keyToId.set(String(item.key), `${run.id}-${String(item.key)}`);
         }
         return parsed.tasks.slice(0, 6).map((item: any) => {
-          const toolId = availableTools.some((t) => t.id === item.toolId)
-            ? String(item.toolId)
-            : 'workspace.create_artifact';
+          const toolId = String(item.toolId || '');
           const toolMeta = availableTools.find((t) => t.id === toolId);
           const requiresApproval =
             toolMeta?.riskLevel === 'privileged' ||
@@ -599,7 +641,7 @@ Available tools:\n${toolBrief}`,
             actionSummary: String(item.actionSummary || item.title || '').slice(0, 240),
             toolId,
             dependencies: Array.isArray(item.dependsOnKeys)
-              ? item.dependsOnKeys.map((k: string) => keyToId.get(String(k))!).filter(Boolean)
+              ? item.dependsOnKeys.map((k: string) => keyToId.get(String(k)) ?? '')
               : [],
             requiredCapabilities: toolMeta?.requiredPermissions || ['read'],
             inputs: {

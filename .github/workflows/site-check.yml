@@ -1,0 +1,32 @@
+name: Check deployed Jottings
+on:
+  workflow_dispatch:
+    inputs:
+      origin:
+        required: true
+        description: HTTPS origin of the deployed site
+        type: string
+  deployment_status:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || (vars.SITE_URL != '' && (github.event_name == 'push' || github.event.deployment_status.state == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare browser
+        run: |
+          npm install --prefix "$RUNNER_TEMP/smoke" playwright-core@1.66.1
+          "$RUNNER_TEMP/smoke/node_modules/.bin/playwright-core" install --with-deps chromium --only-shell
+          cp scripts/site-smoke.mjs "$RUNNER_TEMP/smoke/"
+      - name: Check public routes, tools and guest workspace
+        env:
+          SITE_URL: ${{ inputs.origin || vars.SITE_URL }}
+        run: node "$RUNNER_TEMP/smoke/site-smoke.mjs"

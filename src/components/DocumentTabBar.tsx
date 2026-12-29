@@ -405,14 +405,12 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
   const isProGrantedUser = isProGrantedAccount(user?.email);
   const effectiveLimitBytes = storageLimitBytes || getPlanStorageLimitBytes(userPlan, user?.email);
   const effectiveUsedBytes = Math.max(0, storageUsedBytes);
-  const usedPercent = Math.min(100, Math.round((effectiveUsedBytes / Math.max(1, effectiveLimitBytes)) * 100));
+  const usedPercent = effectiveLimitBytes === 0 ? 0 : Math.min(100, Math.round((effectiveUsedBytes / Math.max(1, effectiveLimitBytes)) * 100));
   const remainingBytes = Math.max(0, effectiveLimitBytes - effectiveUsedBytes);
   const effectiveDocCount = documentsCount ?? documents.length;
   const effectiveDocLimit =
     monthlyDocLimit !== undefined
       ? monthlyDocLimit
-      : userPlan === 'free' && !isDevUser && !isProGrantedUser
-      ? 5
       : null;
   const ringRadius = 13.5;
   const ringCircumference = 2 * Math.PI * ringRadius;
@@ -528,7 +526,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
       className="relative z-[70] w-full bg-slate-100/95 dark:bg-[#0a0b0f] border-b border-slate-200 dark:border-white/[0.07] text-slate-900 dark:text-white shrink-0 select-none"
     >
       {/* ROW 1: BALANCED COMPACT STUDIO TAB STRIP */}
-      <div className="flex items-center justify-between px-2 h-[33px] pt-[3px] bg-slate-50 dark:bg-[#06070a] relative z-40">
+      <div className="flex items-center justify-between px-2 h-12 md:h-[33px] pt-[3px] bg-slate-50 dark:bg-[#06070a] relative z-40">
         {/* TAB SCROLL AREA + UNCLIPPED TAB LIST TRIGGER */}
         <MotionConfig reducedMotion="user">
         <div className="flex items-end flex-1 min-w-0 pr-2 gap-1 h-full">
@@ -619,7 +617,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                   onSelectTab(docId);
                 }}
                 title={displayTitle}
-                className={`group relative flex items-center gap-1.5 w-[138px] sm:w-[206px] md:w-[230px] h-[29px] px-2 sm:px-2.5 py-0 text-[11.5px] leading-none font-medium rounded-t-lg transition-colors cursor-pointer shrink-0 border-t border-x overflow-hidden ${
+                className={`group relative flex items-center gap-1.5 w-[138px] sm:w-[206px] md:w-[230px] h-11 md:h-[29px] px-2 sm:px-2.5 py-0 text-[11.5px] leading-none font-medium rounded-t-lg transition-colors cursor-pointer shrink-0 border-t border-x overflow-hidden ${
                   isActive
                     ? isLightMode
                       ? 'bg-white text-slate-900 border-t-slate-900/70 border-x-slate-200 z-10 shadow-xs'
@@ -762,7 +760,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
               whileTap={{ scale: 0.92 }}
               transition={{ layout: { type: 'spring', stiffness: 460, damping: 36 } }}
               onClick={onNewTab}
-              className="self-center h-[24px] w-[24px] flex items-center justify-center p-0 text-neutral-500 hover:text-white hover:bg-white/[0.06] rounded-md text-xs transition-colors shrink-0 cursor-pointer ml-0.5"
+              className="self-center h-11 w-11 md:h-[24px] md:w-[24px] flex items-center justify-center p-0 text-neutral-500 hover:text-white hover:bg-white/[0.06] rounded-md text-xs transition-colors shrink-0 cursor-pointer ml-0.5"
               title="Open New Tab"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -774,7 +772,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
             <button
               ref={tabListBtnRef}
               onClick={() => setIsDropdownOpen((prev) => !prev)}
-              className="h-[24px] w-[24px] flex items-center justify-center p-0 text-slate-500 dark:text-neutral-400 hover:text-slate-950 dark:hover:text-white hover:bg-slate-200/80 dark:hover:bg-neutral-800 rounded-md text-xs transition-colors cursor-pointer"
+              className="h-11 w-11 md:h-[24px] md:w-[24px] flex items-center justify-center p-0 text-slate-500 dark:text-neutral-400 hover:text-slate-950 dark:hover:text-white hover:bg-slate-200/80 dark:hover:bg-neutral-800 rounded-md text-xs transition-colors cursor-pointer"
               title="All open tabs"
             >
               <ChevronDown className="w-3.5 h-3.5" />
@@ -2017,7 +2015,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
             <button
               type="button"
               onClick={onOpenJottingLabs}
-              className="hidden md:flex items-center gap-1 h-[24px] px-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold transition-all active:scale-95 cursor-pointer shrink-0"
+              className="flex items-center gap-1 h-[24px] px-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold transition-all active:scale-95 cursor-pointer shrink-0"
               title="Open JottingLabs — Infinite Canvas & Universal Tool Creator (/jottinglabs)"
               aria-label="Open JottingLabs Studio"
             >
@@ -2064,7 +2062,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                 setIsProfileMenuOpen((prev) => !prev);
                 setIsNotificationsOpen(false);
               }}
-              className="relative flex items-center gap-1.5 h-[25px] pl-0.5 pr-1.5 py-0 rounded-full bg-white dark:bg-[#14151c] hover:bg-slate-100 dark:hover:bg-neutral-800/80 border border-slate-200 dark:border-neutral-800/90 transition-colors cursor-pointer group"
+              className="relative flex items-center gap-1.5 h-11 md:h-[25px] pl-0.5 pr-1.5 py-0 rounded-full bg-white dark:bg-[#14151c] hover:bg-slate-100 dark:hover:bg-neutral-800/80 border border-slate-200 dark:border-neutral-800/90 transition-colors cursor-pointer group"
               title={`Supabase Space: ${formatBytesCompact(effectiveUsedBytes)} / ${formatBytesCompact(effectiveLimitBytes)} (${usedPercent}% used)`}
               aria-label={`Account menu (${usedPercent}% Supabase space used)`}
             >
@@ -2118,7 +2116,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
               align="right"
               offsetY={6}
             >
-              <div className="w-76 max-h-[min(560px,calc(100vh-76px))] bg-white dark:bg-[#0b0d13] border border-slate-200/90 dark:border-white/[0.1] rounded-2xl shadow-2xl dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)] flex flex-col overflow-hidden text-xs text-slate-700 dark:text-neutral-200">
+              <div className="w-76 max-w-[calc(100vw-1rem)] max-h-[min(560px,calc(100dvh-76px-env(safe-area-inset-top)))] bg-white dark:bg-[#0b0d13] border border-slate-200/90 dark:border-white/[0.1] rounded-2xl shadow-2xl dark:shadow-[0_24px_64px_rgba(0,0,0,0.85)] flex flex-col overflow-hidden text-xs text-slate-700 dark:text-neutral-200">
                 {/* Pinned Header: Modern Author Identity + Workspace + Storage Strip */}
                 <div className="p-2.5 pb-2 space-y-2 shrink-0 border-b border-slate-200/80 dark:border-white/[0.08] bg-slate-50/70 dark:bg-white/[0.02]">
                   {/* Identity Row */}

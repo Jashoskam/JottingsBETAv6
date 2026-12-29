@@ -7,3 +7,9 @@ coverage/
 .env*
 !.env.example
 .jottinglabs-*/
+
+state/
+release-desktop/
+
+# Generated public desktop endpoint configuration
+electron/desktop-config.json

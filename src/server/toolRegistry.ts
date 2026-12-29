@@ -1,9 +1,10 @@
+import {referenceText,validateGenerated} from './artifactFlow';
+import { fetchPinnedPublicUrl, parsePublicUrl } from './publicHttp';
+import { readBoundedJson } from './productionRuntime';
+import { stateDirectory } from './stateDirectory';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import net from 'node:net';
-import dns from 'node:dns/promises';
-import { execFile } from 'node:child_process';
 import { GoogleGenAI } from '@google/genai';
 import type {
   BrandKitConfig,
@@ -18,12 +19,12 @@ import type {
 import { validateProjectAgainstBrandKit } from '../lib/agent/brandValidator';
 import { runUniversalCompletion, type UnifiedCompletionRequest } from './providerLayer';
 
-const AGENT_STORE_DIR = path.join(process.cwd(), '.jottinglabs-agent');
+const AGENT_STORE_DIR = stateDirectory('.jottinglabs-agent');
 const MCP_CONFIG_FILE = path.join(AGENT_STORE_DIR, 'mcp-servers.json');
 const AUDIT_LOG_FILE = path.join(AGENT_STORE_DIR, 'audit.jsonl');
 
 function ensureAgentStoreDir() {
-  fs.mkdirSync(AGENT_STORE_DIR, { recursive: true });
+  fs.mkdirSync(AGENT_STORE_DIR, { recursive: true, mode: 0o700 });
 }
 
 export function appendToolAuditLog(entry: Omit<PermissionAuditEntry, 'id' | 'timestamp'>): PermissionAuditEntry {
@@ -34,7 +35,7 @@ export function appendToolAuditLog(entry: Omit<PermissionAuditEntry, 'id' | 'tim
     ...entry,
   };
   try {
-    fs.appendFileSync(AUDIT_LOG_FILE, JSON.stringify(full) + '\n', 'utf8');
+    fs.appendFileSync(AUDIT_LOG_FILE, JSON.stringify(full) + '\n', { encoding: 'utf8', mode: 0o600 });
   } catch {
     // non-fatal disk log error
   }
@@ -92,41 +93,13 @@ export function loadMcpServers(): McpServerConfig[] {
 function saveMcpServers(list: McpServerConfig[]): void {
   ensureAgentStoreDir();
   mcpServersCache = list;
-  fs.writeFileSync(MCP_CONFIG_FILE, JSON.stringify(list, null, 2), 'utf8');
-}
-
-function isBlockedPrivateIp(ip: string): boolean {
-  const clean = ip.split('%')[0].toLowerCase();
-  if (clean === '::1' || clean === '::') return true;
-  if (net.isIPv4(clean)) {
-    const [a, b] = clean.split('.').map(Number);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a >= 224) return true;
-  }
-  return false;
+  const temp = MCP_CONFIG_FILE + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify(list, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(temp, MCP_CONFIG_FILE);
 }
 
 async function validateSafeMcpHttpEndpoint(rawUrl: string): Promise<string> {
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Remote MCP HTTP servers must use HTTPS.');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
-    throw new Error('Use Local Bridge stdio transport for local MCP processes.');
-  }
-  if (net.isIP(host)) {
-    if (isBlockedPrivateIp(host)) throw new Error('Private IP blocked for MCP endpoint.');
-  } else {
-    const addrs = await dns.lookup(host, { all: true });
-    for (const a of addrs) {
-      if (isBlockedPrivateIp(a.address)) throw new Error('Private DNS target blocked for MCP endpoint.');
-    }
-  }
-  return parsed.toString();
+  return parsePublicUrl(rawUrl).toString();
 }
 
 const mcpDiscoveredToolsMap = new Map<string, ToolDescriptor[]>();
@@ -139,7 +112,6 @@ export async function registerAndDiscoverMcpServer(input: {
   bridgeUrl?: string;
   bridgeToken?: string;
 }): Promise<McpServerConfig> {
-  const servers = loadMcpServers();
   const id = `mcp-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const server: McpServerConfig = {
     id,
@@ -155,18 +127,21 @@ export async function registerAndDiscoverMcpServer(input: {
   if (server.transport === 'http') {
     try {
       const safeUrl = await validateSafeMcpHttpEndpoint(server.endpointOrCommand);
-      const rpcRes = await fetch(safeUrl, {
+      const rpcRes = await fetchPinnedPublicUrl(safeUrl, {
+        maxBytes: 2 * 1024 * 1024, redirect: 'error',
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
         signal: AbortSignal.timeout(8000),
       });
       if (!rpcRes.ok) {
+        await rpcRes.body?.cancel().catch(() => {});
         server.status = 'error';
         server.error = `HTTP ${rpcRes.status} from MCP server`;
       } else {
-        const json: any = await rpcRes.json().catch(() => ({}));
-        const toolsList = Array.isArray(json?.result?.tools) ? json.result.tools : [];
+        const json: any = await readBoundedJson(rpcRes, 2 * 1024 * 1024);
+        if (json?.error || !Array.isArray(json?.result?.tools)) throw new Error('MCP tools/list did not return a valid tool list.');
+        const toolsList = json.result.tools.slice(0, 200);
         const descriptors: ToolDescriptor[] = toolsList.map((t: any) => ({
           id: `mcp.${server.id}.${String(t.name || 'tool')}`,
           name: String(t.name || 'MCP Tool'),
@@ -229,7 +204,7 @@ export async function registerAndDiscoverMcpServer(input: {
     }
   }
 
-  saveMcpServers([...servers, server]);
+  saveMcpServers([...loadMcpServers(), server]);
   return server;
 }
 
@@ -249,7 +224,7 @@ export function deleteMcpServer(serverId: string): boolean {
 export function assertSafeLoopbackBridgeUrl(rawUrl: string): string {
   const parsed = new URL(rawUrl.trim());
   const host = parsed.hostname.toLowerCase();
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || (host !== '127.0.0.1' && host !== 'localhost')) {
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/' || (host !== '127.0.0.1' && host !== 'localhost')) {
     throw new Error('Local Bridge URL must target 127.0.0.1 or localhost.');
   }
   return parsed.toString().replace(/\/+$/, '');
@@ -262,9 +237,11 @@ export async function callLocalBridge(
   body?: Record<string, unknown>,
   timeoutMs = 30000
 ): Promise<any> {
+  if (process.env.NODE_ENV === 'production') throw new Error('Local Bridge must be called from the user’s device, not the hosted server.');
   const base = assertSafeLoopbackBridgeUrl(bridgeUrl);
   const res = await fetch(`${base}${routePath}`, {
     method: body ? 'POST' : 'GET',
+    redirect: 'error',
     headers: {
       'Content-Type': 'application/json',
       'X-JottingLabs-Bridge-Token': bridgeToken,
@@ -290,7 +267,7 @@ export function listAllRegisteredTools(options?: {
   hasGeminiKey?: boolean;
   hasFfmpeg?: boolean;
 }): ToolDescriptor[] {
-  const bridgeReady = Boolean(options?.bridgeConnected);
+  const bridgeReady = process.env.NODE_ENV !== 'production' && Boolean(options?.bridgeConnected);
   const installedSet = new Set((options?.bridgeApps || []).map((s) => s.toLowerCase()));
   const hasGemini = options?.hasGeminiKey ?? Boolean((process.env.GEMINI_API_KEY || '').trim());
 
@@ -372,19 +349,18 @@ export function listAllRegisteredTools(options?: {
       source: 'native',
     },
     {
-      id: 'media.ffmpeg_process',
-      name: 'Process Audio/Video Media (FFmpeg)',
-      description: 'Inspects duration/streams or extracts preview frames and clips using local FFmpeg.',
+      id: 'media.plan_cutdown',
+      name: 'Create a video edit plan',
+      description: 'Write an editable timeline document using project annotations. No video is rendered.',
       category: 'media',
-      inputSchema: { type: 'object', properties: { action: { type: 'string' }, inputPath: { type: 'string' } } },
+      inputSchema: { type: 'object', properties: { aspect: { type: 'string' }, prompt: { type: 'string' } } },
       outputSchema: { type: 'object' },
-      requiredPermissions: ['execute', 'read', 'write'],
+      requiredPermissions: ['read', 'write'],
       supportedOS: ['darwin', 'win32', 'linux'],
-      appDependencies: ['ffmpeg'],
+      appDependencies: [],
       timeoutMs: 60000,
       riskLevel: 'moderate',
-      availability: options?.hasFfmpeg === false ? 'unavailable' : 'available',
-      unavailableReason: options?.hasFfmpeg === false ? 'FFmpeg binary not detected on host PATH.' : undefined,
+      availability: 'available',
       source: 'native',
     },
     {
@@ -499,6 +475,7 @@ export interface ToolExecutionContext {
   model?: string;
   nodes: StudioCanvasNode[];
   artifacts: StudioArtifact[];
+  parents?: StudioArtifact[];
   selectedNodeIds: string[];
   brandKit?: BrandKitConfig | null;
   memoriesSummary: string;
@@ -604,7 +581,7 @@ export async function executeRegisteredTool(
       messages: [
         {
           role: 'user',
-          text: `${prompt}\n${ctx.annotationsContext ? `\nVisual Annotations Context:\n${ctx.annotationsContext}` : ''}`,
+          text: `${prompt}${referenceText(ctx.parents || [])}\n${ctx.annotationsContext ? `\nVisual Annotations Context:\n${ctx.annotationsContext}` : ''}`,
         },
       ],
       bridgeUrl: ctx.bridgeUrl,
@@ -619,6 +596,7 @@ export async function executeRegisteredTool(
       .replace(/\n?```$/i, '')
       .trim();
 
+    validateGenerated(cleanedContent, kind);
     const artifactId = `art-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const resolvedArtifactKind: StudioArtifact['kind'] =
       kind === 'svg'
@@ -821,33 +799,12 @@ export async function executeRegisteredTool(
   }
 
   if (toolId === 'media.ffmpeg_process') {
-    const versionOut = await new Promise<string>((resolve, reject) => {
-      execFile('ffmpeg', ['-version'], { timeout: 3000 }, (err, stdout) => {
-        if (err) reject(err);
-        else resolve(String(stdout || '').split('\n')[0] || 'ffmpeg');
-      });
-    }).catch(() => null);
-
-    if (versionOut) {
-      appendToolAuditLog({
-        actor,
-        toolId,
-        capability: 'execute',
-        riskLevel: 'moderate',
-        decision: 'allowed',
-        target: ctx.projectId,
-        summary: `Verified local FFmpeg binary (${versionOut}).`,
-      });
-      return {
-        ok: true,
-        output: { ffmpegVersion: versionOut, status: 'ready', executionMode: 'native_ffmpeg' },
-      };
-    }
-
-    // Plug-and-play browser fallback: synthesize an editable EDL & cutdown spec onto the canvas
+    return { ok: false, output: {}, error: 'This legacy step cannot render video. Use Browser Media Lab to trim a clip or media.plan_cutdown for a timeline.' };
+  }
+  if (toolId === 'media.plan_cutdown') {
     const now = new Date().toISOString();
     const aspect = String(inputs.aspect || inputs.targetAspect || '16:9 + 9:16');
-    const workflowLabel = String(inputs.workflowName || 'Video Edit & Cutdown');
+    const workflowLabel = String(inputs.workflowName || inputs.prompt || 'Video Edit & Cutdown');
     const completion = await runUniversalCompletion({
       providerId: ctx.providerId,
       model: ctx.model,
@@ -864,14 +821,15 @@ export async function executeRegisteredTool(
       signal: ctx.signal,
     });
 
-    const edlContent = `> **Browser Timeline Spec Mode** — Local \`ffmpeg\` binary was not detected on this host. Connect Local Bridge or install FFmpeg to transcode MP4 files automatically.\n\n${completion.text.trim()}`;
+    if (!completion.text.trim()) return {ok:false, output:{}, error:'No timeline was returned.'};
+    const edlContent = `> **Edit plan** — No video has been rendered. Use Browser Media Lab for local cuts.\n\n${completion.text.trim()}`;
     const artId = `art-edl-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     const artifact: StudioArtifact = {
       id: artId,
       projectId: ctx.projectId,
       title: `Cutdown EDL Spec (${aspect}).md`,
       kind: 'document',
-      sourceApplication: 'JottingLabs Timeline Spec (FFmpeg Fallback)',
+      sourceApplication: 'JottingLabs Edit Plan',
       mimeType: 'text/markdown',
       version: 1,
       editableNativeFormat: true,
@@ -914,14 +872,14 @@ export async function executeRegisteredTool(
       riskLevel: 'safe',
       decision: 'allowed',
       target: artId,
-      summary: `FFmpeg absent; created browser-editable EDL & cutdown spec "${artifact.title}".`,
+      summary: `Created browser-editable EDL & cutdown spec "${artifact.title}".`,
     });
 
     return {
       ok: true,
       output: {
-        executionMode: 'browser_edl_spec_fallback',
-        note: 'Local FFmpeg not installed; generated editable EDL & FFmpeg command spec on canvas.',
+        executionMode: 'timeline_document',
+        note: 'Timeline document created. No media rendered.',
         artifactId: artId,
         nodeId: node.id,
       },
@@ -932,7 +890,10 @@ export async function executeRegisteredTool(
 
   // Bridge tools
   if (toolId.startsWith('bridge.')) {
-    if (!ctx.bridgeUrl || !ctx.bridgeToken) {
+    if (process.env.NODE_ENV === 'production' || !ctx.bridgeUrl || !ctx.bridgeToken) {
+      if (toolId !== 'bridge.blender_run' || inputs.previewOnly !== true) {
+        return {ok:false, output:{}, error:'This action requires a paired device running the Local Bridge. No external app was controlled.'};
+      }
       // Plug-and-play browser 3D fallback for bridge.blender_run: build interactive Three.js scene spec + Blender bpy script
       if (toolId === 'bridge.blender_run') {
         const subject = String(inputs.subject || inputs.sceneName || inputs.prompt || 'Studio 3D Concept');
@@ -1310,7 +1271,8 @@ export async function executeRegisteredTool(
     }
     if (server.transport === 'http') {
       const safeUrl = await validateSafeMcpHttpEndpoint(server.endpointOrCommand);
-      const rpcRes = await fetch(safeUrl, {
+      const rpcRes = await fetchPinnedPublicUrl(safeUrl, {
+        maxBytes: 2 * 1024 * 1024, redirect: 'error',
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1321,8 +1283,8 @@ export async function executeRegisteredTool(
         }),
         signal: AbortSignal.timeout(30000),
       });
-      const json: any = await rpcRes.json().catch(() => ({}));
-      if (!rpcRes.ok || json?.error) {
+      const json: any = await readBoundedJson(rpcRes, 2 * 1024 * 1024);
+      if (!rpcRes.ok || json?.error || !Object.prototype.hasOwnProperty.call(json || {}, 'result') || json?.result?.isError === true) {
         return {
           ok: false,
           output: {},

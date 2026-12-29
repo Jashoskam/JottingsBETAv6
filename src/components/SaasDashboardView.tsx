@@ -40,6 +40,8 @@ import {
   fetchUserProfile,
   updateUserProfile,
   getSupabaseAuthHeaders,
+  getSupabaseAccessToken,
+  syncServerAuthCapabilities,
   fetchLegalStatus,
   recordLegalConsent,
   exportPersonalDataBundle,
@@ -318,7 +320,6 @@ export const SaasDashboardView: React.FC<SaasDashboardViewProps> = ({
       onShowToast('Paid plan upgrades require verified billing activation.');
       return;
     }
-    onChangePlan(nextPlan);
     try {
       const headers = await getSupabaseAuthHeaders();
       const resp = await fetch('/api/profile', {
@@ -331,10 +332,13 @@ export const SaasDashboardView: React.FC<SaasDashboardViewProps> = ({
         onShowToast(errData?.error || 'Plan update could not be verified');
         return;
       }
-    } catch {}
+      const caps = await syncServerAuthCapabilities(await getSupabaseAccessToken(), user.email);
+      if (caps.cloudPlan !== nextPlan) { onShowToast('Plan change could not be verified'); return; }
+      onChangePlan(nextPlan);
+    } catch { onShowToast('Could not update plan'); return; }
     onShowToast(
       nextPlan === 'free'
-        ? 'Switched to Free plan (5 items/month · 5 MB)'
+        ? 'Switched to Free plan (device storage only)'
         : nextPlan === 'team' || nextPlan === 'developer'
         ? 'Active plan: Team'
         : 'Active plan: Pro'
@@ -346,7 +350,7 @@ export const SaasDashboardView: React.FC<SaasDashboardViewProps> = ({
   );
 
   const monthlyDocCount = Math.max(usage?.documentsCount ?? 0, documents.length);
-  const freeQuotaUsedPct = Math.min(100, Math.round((monthlyDocCount / 5) * 100));
+
 
   const chartData = [
     { name: 'Documents', count: monthlyDocCount },
@@ -425,25 +429,13 @@ export const SaasDashboardView: React.FC<SaasDashboardViewProps> = ({
               <span className={mutedText}>Plan</span>
               <span className="font-semibold">
                 {userPlan === 'free'
-                  ? 'Free (5/mo)'
+                  ? 'Free (local only)'
                   : userPlan === 'team' || userPlan === 'developer'
                   ? 'Team (₹1,599/mo)'
                   : 'Pro (₹799/mo)'}
               </span>
             </div>
-            {userPlan === 'free' && (
-              <>
-                <div className="h-1.5 rounded-full bg-neutral-800 overflow-hidden">
-                  <div
-                    className="h-full bg-indigo-500 transition-all"
-                    style={{ width: `${freeQuotaUsedPct}%` }}
-                  />
-                </div>
-                <div className={`text-[11px] font-mono tabular-nums ${mutedText}`}>
-                  {monthlyDocCount} / 5 docs used
-                </div>
-              </>
-            )}
+            {userPlan === 'free' && <div className={`text-[11px] ${mutedText}`}>{monthlyDocCount} local documents</div>}
           </div>
         )}
       </aside>
@@ -506,30 +498,6 @@ export const SaasDashboardView: React.FC<SaasDashboardViewProps> = ({
                   </button>
                 </div>
               </div>
-
-              {/* Free Tier Limit Warning */}
-              {userPlan === 'free' && monthlyDocCount >= 5 && (
-                <div className="p-4 rounded-xl border border-amber-500/40 bg-amber-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-2.5 text-xs text-amber-200">
-                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    <div>
-                      <div className="font-semibold text-white">
-                        Free tier monthly limit reached (5 documents)
-                      </div>
-                      <div className="text-amber-200/80 mt-0.5">
-                        Upgrade to Pro (₹799/month) or Team (₹1,599/month) for unlimited documents, team workspaces, and full AI/code execution.
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleTierSwitch('pro')}
-                    className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    Upgrade to Pro (₹799/mo)
-                  </button>
-                </div>
-              )}
 
               {/* 4-Column KPI Grid with Skeleton Loading State */}
               {loadingUsage ? (
@@ -1039,7 +1007,7 @@ export const SaasDashboardView: React.FC<SaasDashboardViewProps> = ({
                   <div>
                     <div className="text-sm font-semibold">Subscription Tier</div>
                     <p className={`text-xs mt-0.5 ${mutedText}`}>
-                      Choose between Free (₹0 · 5 MB), Pro (₹799/month · 15 MB), or Team (₹1,599/month · 30 MB).
+                      Choose between Free (₹0 · on-device only), Pro (₹799/month · 15 MB), or Team (₹1,599/month · 30 MB).
                     </p>
                   </div>
                 </div>
@@ -1061,7 +1029,7 @@ export const SaasDashboardView: React.FC<SaasDashboardViewProps> = ({
                       {userPlan === 'free' && <Check className="w-4 h-4 text-indigo-400" />}
                     </div>
                     <div className="text-lg font-bold font-mono tabular-nums">₹0 / month</div>
-                    <div className={`text-xs ${mutedText}`}>Up to 5 documents/month · 5 MB cap</div>
+                    <div className={`text-xs ${mutedText}`}>Local documents · no cloud storage</div>
                   </button>
 
                   <button

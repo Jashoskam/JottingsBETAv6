@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('jottingDesktop', {
   isElectron: true,
   platform: process.platform,
   arch: process.arch,
+  getHostedApiOrigin: () => ipcRenderer.invoke('jotting:hosted-api-origin'),
   appVersion: process.env.npm_package_version || '2.0.0',
   pickVaultDirectory: () => ipcRenderer.invoke('jotting:pick-vault'),
   getSavedVaultDirectory: () => ipcRenderer.invoke('jotting:get-saved-vault'),

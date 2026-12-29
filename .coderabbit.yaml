@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: assertive
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "src/server/**"
+      instructions: "Check workspace ownership, approval and cancellation handling, private data in logs, provider costs and evidence of actual tool output."
+    - path: "electron/**"
+      instructions: "Check the allowed renderer origin, preload API scope, vault paths and cross-platform behaviour."
+    - path: "src/components/studio/**"
+      instructions: "Check mobile controls, error and loading states, media cleanup and whether previews are clearly distinguished from completed renders."

@@ -1,3 +1,5 @@
+> **Production policy update:** The primary web container no longer includes a compiler or executes arbitrary user scripts. The local compiler instructions below apply only to development or an independently isolated worker. Hosted code execution requires an authenticated HTTPS worker and cannot fall back to the web host. See PRODUCTION_READINESS.md.
+
 # Code Runner Environment Pre-configuration & Timeout Guide
 
 This guide details how to pre-configure, verify, and tune the execution container environment for native C, C++, and Python code execution in Jottings.

@@ -332,7 +332,7 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
     storageUsedBytes,
     localUsage?.storageUsedBytes ?? 0
   );
-  const usedPercent = Math.min(
+  const usedPercent = effectiveLimitBytes === 0 ? 0 : Math.min(
     100,
     Math.round((effectiveUsedBytes / Math.max(1, effectiveLimitBytes)) * 100)
   );
@@ -735,7 +735,7 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
               </div>
               <div className="flex items-center justify-between text-[11px] text-neutral-500">
                 <span className="font-mono tabular-nums">
-                  {formatBytesCompact(effectiveUsedBytes)} / {formatBytesCompact(effectiveLimitBytes)}
+                  {effectiveLimitBytes === 0 ? formatBytesCompact(effectiveUsedBytes) + ' on device' : formatBytesCompact(effectiveUsedBytes) + ' / ' + formatBytesCompact(effectiveLimitBytes)}
                 </span>
                 <button
                   type="button"
@@ -1447,7 +1447,7 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                             {isDevUser
                               ? 'Developer Max · 500 MB capacity · Unlimited documents'
                               : userPlan === 'free'
-                              ? 'Free · 5 documents/month · 5 MB storage'
+                              ? 'Free · device storage only'
                               : userPlan === 'pro'
                               ? 'Pro · ₹799/month · Unlimited vaults · 15 MB storage'
                               : 'Team · ₹1,599/month · 5 seats · 30 MB storage'}
@@ -1803,7 +1803,7 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                       <p className="text-xs text-neutral-500 mt-1">
                         {isDevUser
                           ? `Developer Max allocation (${formatBytesCompact(SUPABASE_TOTAL_QUOTA_BYTES)} capacity).`
-                          : `Plan allocation (${formatBytesCompact(effectiveLimitBytes)} within ${USER_POOL_SHARE_PCT}% shared pool).`}
+                          : effectiveLimitBytes === 0 ? 'Device storage only. No cloud allocation.' : `Plan allocation (${formatBytesCompact(effectiveLimitBytes)} within ${USER_POOL_SHARE_PCT}% shared pool).`}
                       </p>
                     </div>
                     <button
@@ -1819,10 +1819,10 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                   <div className="space-y-2.5 pb-6 border-b border-white/[0.06]">
                     <div className="flex items-baseline justify-between text-xs">
                       <span className="font-mono tabular-nums text-neutral-100 font-medium">
-                        {formatBytesCompact(effectiveUsedBytes)} used ({usedPercent}%)
+                        {formatBytesCompact(effectiveUsedBytes)} used{effectiveLimitBytes > 0 ? ' (' + usedPercent + '%)' : ' on device'}
                       </span>
                       <span className="font-mono tabular-nums text-neutral-500">
-                        {formatBytesCompact(remainingBytes)} free of {formatBytesCompact(effectiveLimitBytes)}
+                        {effectiveLimitBytes === 0 ? 'No cloud storage' : formatBytesCompact(remainingBytes) + ' free of ' + formatBytesCompact(effectiveLimitBytes)}
                       </span>
                     </div>
                     <div className="w-full h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
@@ -2114,23 +2114,23 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                               setErasureError('Confirmation email must match your account email.');
                               return;
                             }
-                            if (erasurePhrase.trim() !== 'DELETE MY UNISON DATA') {
-                              setErasureError('Type DELETE MY UNISON DATA exactly to confirm.');
+                            if (erasurePhrase.trim() !== 'DELETE MY ACCOUNT') {
+                              setErasureError('Type DELETE MY ACCOUNT exactly to confirm.');
                               return;
                             }
                             setErasingAccount(true);
-                            const ok = await deleteAccountAndData(erasureEmail.trim(), erasurePhrase.trim());
-                            if (ok) {
+                            const result = await deleteAccountAndData(erasureEmail.trim(), erasurePhrase.trim());
+                            if (result.deleted) {
                               await onAccountDeleted();
                             } else {
-                              setErasureError('Account erasure failed. Verify your confirmation inputs.');
+                              setErasureError(result.error || 'Account deletion failed. Verify your confirmation inputs.');
                             }
                             setErasingAccount(false);
                           }}
                           className="p-4 rounded-xl bg-rose-950/15 border border-rose-500/25 space-y-3"
                         >
                           <div className="text-xs text-rose-200 font-medium">
-                            Permanent account deletion cannot be undone.
+                            Account deletion cannot be undone. File storage, local vaults and backup retention need separate erasure verification.
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             <input
@@ -2144,7 +2144,7 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                               type="text"
                               value={erasurePhrase}
                               onChange={(e) => setErasurePhrase(e.target.value)}
-                              placeholder="Type: DELETE MY UNISON DATA"
+                              placeholder="Type: DELETE MY ACCOUNT"
                               className="px-3 py-2 rounded-lg bg-[#06070a] border border-rose-500/25 text-xs text-white font-mono"
                             />
                           </div>

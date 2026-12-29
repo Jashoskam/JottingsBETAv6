@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { syncServerAuthCapabilities } from '../lib/supabase';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { JotDocument } from '../types';
 import {
   mergeWorkspaceContextStates,
@@ -45,7 +46,9 @@ const makeDoc = (overrides: Partial<JotDocument>): JotDocument => ({
 });
 
 describe('Workspace Context Persistence & Strict Context Share Mode', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({authenticated:true,email:'paid@example.test',userId:'default-workspace-user',cloudPlan:'pro'})));
+    await syncServerAuthCapabilities('test-token');
     const storage = createMemoryStorage();
     (globalThis as any).window = {
       localStorage: storage,

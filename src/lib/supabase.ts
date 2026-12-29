@@ -1,3 +1,4 @@
+import { acknowledgeDraftCloudRevision, discardLocalDraft } from '../utils/dataIntegrity';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
   JotDocument,
@@ -39,7 +40,6 @@ import {
   getDocLocalRevision,
   getDocSyncedRevision,
   getPendingDirtyDocIds,
-  mergeDocumentsBlockLevel,
   markDocRevisionSyncedToCloud,
   resolveSafeNonRegressiveDocumentMerge,
   saveTempDocDraft,
@@ -200,12 +200,14 @@ function isMissingColumnError(error: any): boolean {
 const missingTablesNotified = new Set<string>();
 const missingCloudTables = new Set<string>();
 const knownMissingColumnsByTable = new Map<string, Set<string>>();
-let upsertJottingCasRpcAvailable: boolean | null = null;
+
 
 export const CLOUD_SYNC_ISSUE_EVENT = 'jottings:cloud-sync-issue';
 
 export interface CloudSyncIssue {
-  kind: 'invalid_config' | 'auth_required' | 'permission_denied' | 'missing_table' | 'network' | 'unknown';
+  documentId?: string;
+  ownerId?: string;
+  kind: 'invalid_config' | 'auth_required' | 'permission_denied' | 'missing_table' | 'network' | 'conflict' | 'unknown';
   table?: string;
   code?: string;
   message: string;
@@ -259,7 +261,6 @@ export function getMissingCloudTables(): string[] {
 export function resetCloudSchemaCaches(): void {
   missingCloudTables.clear();
   knownMissingColumnsByTable.clear();
-  upsertJottingCasRpcAvailable = null;
   clearLastCloudSyncIssue();
 }
 
@@ -712,9 +713,16 @@ export function isAuthenticatedSyncUser(syncUserId?: string | null): boolean {
   );
 }
 
+// Never infer storage entitlement from a local plan flag or mere sign-in.
+export function canUseCloudStorage(userId?: string | null): boolean {
+  return Boolean(userId && serverAuthCapabilities.authenticated &&
+    serverAuthCapabilities.userId === userId &&
+    serverAuthCapabilities.cloudPlan !== 'free');
+}
+
 export async function ensureDefaultSyncUserProfile(user?: UnisonUser | null): Promise<string> {
   const syncUserId = resolveSyncUserId(user?.id);
-  if (user?.id && isAuthenticatedSyncUser(user.id)) {
+  if (user?.id && canUseCloudStorage(user.id)) {
     syncUnisonUser(user).catch(() => {});
   }
   return syncUserId;
@@ -1054,6 +1062,10 @@ export async function signInWithGoogleSupabase(options?: GoogleSignInOptions): P
   } catch {}
 
   // Normalized callback path (no trailing slash) so it matches standard Supabase Redirect URL allowlists
+  if (window.location.protocol === 'jottings:') {
+    popup?.close();
+    throw new Error('Google sign-in is not configured for packaged desktop. Use email authentication.');
+  }
   const redirectTo = `${window.location.origin}/auth/callback`;
   const { data, error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
@@ -1303,13 +1315,14 @@ export async function signInWithGoogleSupabase(options?: GoogleSignInOptions): P
 
 // Sign Out
 export async function signOut() {
+  await clearUserVaultLocalStorage();
   try {
     await supabase.auth.signOut();
   } catch (err) {
     console.warn('Supabase sign out notice:', err);
   }
   resetCanvasWebhookClientState();
-  clearUserVaultLocalStorage();
+  clearServerAuthCapabilities();
 }
 
 // Unison Ecosystem Profile Synchronization (Supabase + Local Cache)
@@ -1320,7 +1333,7 @@ export async function syncUnisonUser(user: {
   unisonId: string;
   avatarUrl?: string;
 }): Promise<boolean> {
-  if (!isAuthenticatedSyncUser(user?.id)) return false;
+  if (!canUseCloudStorage(user?.id)) return false;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(`unison_user_${user.id}`, JSON.stringify(user));
@@ -1353,6 +1366,9 @@ export async function syncUnisonUser(user: {
 }
 
 export async function fetchUnisonUser(userId: string): Promise<any | null> {
+  if (!canUseCloudStorage(userId)) {
+    try { return JSON.parse(window.localStorage.getItem(`unison_user_${userId}`) || "null"); } catch { return null; }
+  }
   try {
     const { data, error } = await supabase
       .from('unison_users')
@@ -1630,17 +1646,22 @@ function extractMissingColumnName(error: any): string | null {
   return null;
 }
 
-async function upsertJottingsWithColumnFallback(
-  rows: Record<string, any>[],
-  coreRows: Record<string, any>[]
-): Promise<{ error: any | null }> {
-  const res = await upsertTableWithSchemaFallback('jottings', rows, 'id');
-  if (!res.error) return { error: null };
-  if (isMissingColumnError(res.error)) {
-    const fallback = await upsertTableWithSchemaFallback('jottings', coreRows, 'id');
-    return { error: fallback.error };
+// Keyset pagination prevents the PostgREST row limit from silently truncating a vault.
+async function fetchAllOwnedRows(table: string, userId: string, delta?: string | null): Promise<{data: any[]; error: any}> {
+  const rows: any[] = [];
+  let after: string | undefined;
+  for (;;) {
+    let query = supabase.from(table).select('*').eq('user_id', userId);
+    if (delta) query = query.gt('updated_at', delta);
+    if (after) query = query.gt('id', after);
+    const { data, error } = await query.order('id', { ascending: true }).limit(250);
+    if (error) return { data: [], error };
+    if (!data?.length) return { data: rows, error: null };
+    rows.push(...data);
+    const next = String(data[data.length - 1].id);
+    if (next === after || rows.length > 100_000) return { data: [], error: new Error('Cloud pagination limit reached') };
+    after = next;
   }
-  return { error: res.error };
 }
 
 // Supabase + Local Persistence Helpers for Notebooks & Jottings
@@ -1649,16 +1670,12 @@ export async function fetchUserNotebooks(userId: string): Promise<JotDocument[]>
   const localOwned = getActiveVaultCacheOwner() === syncUserId;
   const localDocs = localOwned ? getDocsFromLocalStorage() : [];
 
-  if (!isAuthenticatedSyncUser(syncUserId)) {
+  if (!canUseCloudStorage(syncUserId)) {
     return localDocs;
   }
 
   try {
-    const { data, error } = await supabase
-      .from('jottings')
-      .select('*')
-      .eq('user_id', syncUserId)
-      .order('updated_at', { ascending: false });
+    const { data, error } = await fetchAllOwnedRows('jottings', syncUserId);
 
     if (error) {
       console.warn('Supabase jottings fetch notice (using local cache):', error.message);
@@ -1723,7 +1740,7 @@ export async function reconcileNotebooksWithSupabase(
     .map((d) => validateAndSanitizeDocument(d).value)
     .filter((d): d is JotDocument => Boolean(d));
 
-  if (!isAuthenticatedSyncUser(syncUserId)) {
+  if (!canUseCloudStorage(syncUserId)) {
     return { docs: sanitizedLocals, confirmedSyncedIds, remoteFetchOk: false };
   }
 
@@ -1738,16 +1755,7 @@ export async function reconcileNotebooksWithSupabase(
   const isDeltaSync = Boolean(deltaCursor);
 
   try {
-    let query = supabase
-      .from('jottings')
-      .select('*')
-      .eq('user_id', syncUserId);
-
-    if (deltaCursor) {
-      query = query.gt('updated_at', deltaCursor);
-    }
-
-    const { data, error } = await query.order('updated_at', { ascending: false });
+    const { data, error } = await fetchAllOwnedRows('jottings', syncUserId, deltaCursor);
 
     if (error) {
       console.warn('Supabase jottings reconcile notice:', error.message);
@@ -1814,12 +1822,11 @@ export async function reconcileNotebooksWithSupabase(
 
     const nextCursor = computeNextSyncCursor([
       ...remoteDocs.map((d) => d.updatedAt),
-      ...toPush.map((d) => d.updatedAt),
       savedCursor,
     ]);
-    writeSyncCursor(syncUserId, 'jottings', nextCursor);
+    if (remoteDocs.length || savedCursor) writeSyncCursor(syncUserId, 'jottings', nextCursor);
 
-    return { docs: merged, confirmedSyncedIds, remoteFetchOk: true };
+    return { docs: merged.map(d => { const revision = confirmedDocumentRevisions.get(d); return revision === undefined ? d : { ...d, revision }; }), confirmedSyncedIds, remoteFetchOk: true };
   } catch (err) {
     console.warn('Error reconciling jottings with Supabase:', err);
     return { docs: sanitizedLocals, confirmedSyncedIds, remoteFetchOk: false };
@@ -1835,6 +1842,7 @@ export async function saveUserNotebook(
   if (!validated.valid || !validated.value) return false;
   const cleanDoc = validated.value;
   const syncUserId = resolveSyncUserId(userId);
+  if (getActiveVaultCacheOwner() !== syncUserId) return false;
   const expectedRev = getDocLocalRevision(cleanDoc.id);
 
   // 1. Always write through to temporary memory journal first so no keystroke is ever stranded
@@ -1854,179 +1862,92 @@ export async function saveUserNotebook(
     }
   }
 
-  if (!isAuthenticatedSyncUser(syncUserId)) {
+  if (!canUseCloudStorage(syncUserId)) {
     return false;
   }
 
-  // 2. Persist to Supabase `jottings` table with atomic Revision CAS + conflict auto-rebase
-  try {
-    markLocalDocWrite(cleanDoc.id);
-    const { fullPayload, corePayload } = buildJottingPayloads(syncUserId, cleanDoc);
-    const serverRev = typeof cleanDoc.revision === 'number' && cleanDoc.revision > 0 ? cleanDoc.revision : undefined;
+  return (await saveUserNotebooksBatch(syncUserId, [cleanDoc])).includes(cleanDoc.id);
+}
 
-    if (serverRev && upsertJottingCasRpcAvailable !== false) {
+// Acknowledgements are propagated to live React state. No last-write-wins fallback.
+export const CLOUD_DOCUMENT_REVISION_EVENT = 'jottings:cloud-document-revision';
+const writeQueues = new Map<string, Promise<string[]>>();
+const confirmedDocumentRevisions = new WeakMap<JotDocument, number>();
+export async function saveUserNotebooksBatch(userId: string, docs: JotDocument[]): Promise<string[]> {
+  const syncUserId = resolveSyncUserId(userId);
+  if (!canUseCloudStorage(syncUserId)) return [];
+  const validDocs = [...new Map((docs || []).map(d => validateAndSanitizeDocument(d).value)
+    .filter((d): d is JotDocument => Boolean(d)).map(d => [d.id, d])).values()];
+  const snapshots = validDocs.map(doc => ({ doc, localRev: getDocLocalRevision(doc.id) }));
+  const previous = writeQueues.get(syncUserId) ?? Promise.resolve([]);
+  const work = previous.catch(() => []).then(async () => {
+    if (!canUseCloudStorage(syncUserId) || getActiveVaultCacheOwner() !== syncUserId) return [];
+    const succeeded: string[] = [];
+    for (let offset = 0; offset < snapshots.length; offset += 20) {
+      if (getActiveVaultCacheOwner() !== syncUserId || !canUseCloudStorage(syncUserId)) break;
+      const chunk = snapshots.slice(offset, offset + 20);
+      const items = chunk.map(({doc}) => {
+        markLocalDocWrite(doc.id);
+        return { row: buildJottingPayloads(syncUserId, doc).fullPayload, expected_revision: doc.revision ?? 0 };
+      });
       try {
-        const { data: casData, error: casError } = await supabase.rpc('upsert_jotting_cas', {
-          p_row: fullPayload,
-          p_expected_revision: serverRev,
-        });
-        if (casError) {
-          const msg = String(casError.message || '');
-          if (casError.code === 'PGRST202' || msg.includes('Could not find the function')) {
-            upsertJottingCasRpcAvailable = false;
+        const { data, error } = await supabase.rpc('upsert_jottings_cas_batch', { p_items: items });
+        if (error || !Array.isArray(data)) {
+          setLastCloudSyncIssue({ kind: 'unknown', table: 'jottings', message: 'Cloud write unavailable. Local changes retained; check the latest database migration.', timestamp: new Date().toISOString() });
+          continue;
+        }
+        for (const {doc, localRev} of chunk) {
+          const result = data.find((row: any) => row.id === doc.id);
+          if (result?.status !== 'ok' || !Number.isSafeInteger(Number(result.revision))) {
+            setLastCloudSyncIssue({ documentId: doc.id, ownerId: syncUserId, kind: result?.status === 'conflict' ? 'conflict' : 'unknown', table: 'jottings', message: 'Cloud edit conflict or rejected write. Your local version has been retained.', timestamp: new Date().toISOString() });
+            continue;
           }
-        } else if (casData) {
-          upsertJottingCasRpcAvailable = true;
-          if (casData.status === 'conflict' && casData.current_row) {
-            const remoteDoc = mapRowToJotDocument(casData.current_row);
-            const merged = mergeDocumentsBlockLevel(cleanDoc, remoteDoc, { isLocalDirty: true });
-            const nextRevision = Math.max(Number(casData.revision || 1), serverRev) + 1;
-            const mergedWithRev: JotDocument = { ...merged, revision: nextRevision };
-            const retryPayloads = buildJottingPayloads(syncUserId, mergedWithRev);
-            const retryRes = await supabase.rpc('upsert_jotting_cas', {
-              p_row: retryPayloads.fullPayload,
-              p_expected_revision: Number(casData.revision || 1),
-            });
-            if (!retryRes.error) {
-              if (expectedRev > 0) markDocRevisionSyncedToCloud(cleanDoc.id, expectedRev);
-              clearLastCloudSyncIssue();
-              notifyCanvasDocumentWebhookEvent(
-                {
-                  event: 'document.updated',
-                  documentId: cleanDoc.id,
-                  title: cleanDoc.title,
-                  blockCount: Array.isArray(cleanDoc.blocks) ? cleanDoc.blocks.length : 0,
-                },
-                getSupabaseAuthHeaders
-              );
-              return true;
-            }
-          } else if (casData.status === 'ok') {
-            if (expectedRev > 0) markDocRevisionSyncedToCloud(cleanDoc.id, expectedRev);
-            clearLastCloudSyncIssue();
-            notifyCanvasDocumentWebhookEvent(
-              {
-                event: 'document.updated',
-                documentId: cleanDoc.id,
-                title: cleanDoc.title,
-                blockCount: Array.isArray(cleanDoc.blocks) ? cleanDoc.blocks.length : 0,
-              },
-              getSupabaseAuthHeaders
-            );
-            return true;
-          }
+          if (getActiveVaultCacheOwner() !== syncUserId) break;
+          const revision = Number(result.revision);
+          if (localRev > 0) markDocRevisionSyncedToCloud(doc.id, localRev);
+          acknowledgeDraftCloudRevision(syncUserId, doc.id, doc.revision ?? 0, revision);
+          succeeded.push(doc.id);
+          const original = docs.find(d => d.id === doc.id);
+          if (original) confirmedDocumentRevisions.set(original, revision);
+          if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(CLOUD_DOCUMENT_REVISION_EVENT, { detail: { ownerUid: syncUserId, id: doc.id, baseRevision: doc.revision ?? 0, revision } }));
+          notifyCanvasDocumentWebhookEvent({ event: 'document.updated', documentId: doc.id, title: doc.title, blockCount: doc.blocks.length }, getSupabaseAuthHeaders);
         }
       } catch {
-        // Fallback smoothly to table upsert if RPC is not yet provisioned on the database
+        setLastCloudSyncIssue({ kind: 'network', table: 'jottings', message: 'Cloud write failed. Local changes retained.', timestamp: new Date().toISOString() });
       }
     }
-
-    const { error } = await upsertJottingsWithColumnFallback([fullPayload], [corePayload]);
-
-    if (error) {
-      console.warn('Supabase jotting upsert notice:', error.message);
-      return false;
-    }
-    if (expectedRev > 0) {
-      markDocRevisionSyncedToCloud(cleanDoc.id, expectedRev);
-    }
-    notifyCanvasDocumentWebhookEvent(
-      {
-        event: 'document.updated',
-        documentId: cleanDoc.id,
-        title: cleanDoc.title,
-        blockCount: Array.isArray(cleanDoc.blocks) ? cleanDoc.blocks.length : 0,
-      },
-      getSupabaseAuthHeaders
-    );
-    return true;
-  } catch (err) {
-    console.warn('Failed to sync jotting to Supabase:', err);
-    return false;
-  }
-}
-
-export async function saveUserNotebooksBatch(userId: string, docs: JotDocument[]): Promise<string[]> {
-  const validDocs = (docs || [])
-    .map((d) => validateAndSanitizeDocument(d).value)
-    .filter((d): d is JotDocument => Boolean(d));
-  if (validDocs.length === 0) return [];
-  const syncUserId = resolveSyncUserId(userId);
-  if (!isAuthenticatedSyncUser(syncUserId)) return [];
-
-  const revSnapshotById = new Map<string, number>();
-  validDocs.forEach((d) => {
-    markLocalDocWrite(d.id);
-    revSnapshotById.set(d.id, getDocLocalRevision(d.id));
+    if (succeeded.length === snapshots.length) clearLastCloudSyncIssue();
+    return succeeded;
   });
-  const payloads = validDocs.map((d) => buildJottingPayloads(syncUserId, d));
-
-  try {
-    const { error } = await upsertJottingsWithColumnFallback(
-      payloads.map((p) => p.fullPayload),
-      payloads.map((p) => p.corePayload)
-    );
-
-    if (!error) {
-      validDocs.forEach((d) => {
-        const rev = revSnapshotById.get(d.id) || 0;
-        if (rev > 0) markDocRevisionSyncedToCloud(d.id, rev);
-      });
-      return validDocs.map((d) => d.id);
-    }
-  } catch {}
-
-  // Per-doc fallback if batch hit a single invalid row
-  const succeeded: string[] = [];
-  for (const d of validDocs) {
-    const ok = await saveUserNotebook(syncUserId, d, { skipLocalWrite: true });
-    if (ok) succeeded.push(d.id);
+  writeQueues.set(syncUserId, work);
+  try { return await work; } finally {
+    if (writeQueues.get(syncUserId) === work) writeQueues.delete(syncUserId);
   }
-  return succeeded;
 }
 
-export async function deleteUserNotebook(userId: string, docId: string): Promise<boolean> {
+export async function deleteUserNotebook(userId: string, docId: string, expectedRevision?: number): Promise<boolean> {
   const syncUserId = resolveSyncUserId(userId);
-  try {
-    const existing = getDocsFromLocalStorage();
-    saveDocsToLocalStorage(existing.filter((d) => d.id !== docId));
-
-    const versions = getVersionsFromLocalStorage();
-    saveVersionsToLocalStorage(versions.filter((v) => v.jotting_id !== docId));
-
-    const mindmaps = getMindmapsFromLocalStorage();
-    saveMindmapsToLocalStorage(mindmaps.filter((m) => m.notebookId !== docId));
-  } catch (err) {
-    console.warn('Failed to delete local jotting:', err);
+  if (getActiveVaultCacheOwner() !== syncUserId) return false;
+  const existing = getDocsFromLocalStorage();
+  const doc = existing.find(d => d.id === docId);
+  const revision = expectedRevision ?? doc?.revision ?? 0;
+  if (canUseCloudStorage(syncUserId)) {
+    try {
+      const { data, error } = await supabase.rpc('delete_jotting_cas', { p_id: docId, p_expected_revision: revision });
+      if (error || data !== true || getActiveVaultCacheOwner() !== syncUserId) {
+        setLastCloudSyncIssue({ kind: 'conflict', table: 'jottings', message: 'Permanent deletion was not confirmed. The local note is retained.', timestamp: new Date().toISOString() });
+        return false;
+      }
+      notifyCanvasDocumentWebhookEvent({ event: 'document.deleted', documentId: docId }, getSupabaseAuthHeaders);
+    } catch { return false; }
   }
-
-  if (!isAuthenticatedSyncUser(syncUserId)) return false;
-
   try {
-    await supabase.from('document_versions').delete().eq('jotting_id', docId).eq('user_id', syncUserId);
-    await supabase.from('mindmaps').delete().eq('notebook_id', docId).eq('user_id', syncUserId);
-    await supabase.from('document_comments').delete().eq('doc_id', docId).eq('user_id', syncUserId).then(() => {}, () => {});
-    const { error } = await supabase
-      .from('jottings')
-      .delete()
-      .eq('id', docId)
-      .eq('user_id', syncUserId);
-    if (error) {
-      console.warn('Supabase jotting delete notice:', error.message);
-      return false;
-    }
-    notifyCanvasDocumentWebhookEvent(
-      {
-        event: 'document.deleted',
-        documentId: docId,
-      },
-      getSupabaseAuthHeaders
-    );
+    await discardLocalDraft(syncUserId, docId);
+    saveDocsToLocalStorage(getDocsFromLocalStorage().filter(d => d.id !== docId));
+    saveVersionsToLocalStorage(getVersionsFromLocalStorage().filter(v => v.jotting_id !== docId));
+    saveMindmapsToLocalStorage(getMindmapsFromLocalStorage().filter(m => m.notebookId !== docId));
     return true;
-  } catch (err) {
-    console.warn('Failed to delete jotting in Supabase:', err);
-    return false;
-  }
+  } catch { return false; }
 }
 
 // Document Versions Helpers (Supabase + Local Cache)
@@ -2038,6 +1959,7 @@ export async function fetchDocumentVersions(
   const localAll = getVersionsFromLocalStorage();
   const localFiltered = localAll.filter((v) => v.jotting_id === jottingId);
 
+  if (!canUseCloudStorage(syncUserId)) return localFiltered;
   try {
     const { data, error } = await supabase
       .from('document_versions')
@@ -2108,6 +2030,7 @@ export async function saveDocumentVersion(
     saveVersionsToLocalStorage(filtered);
   } catch (err) {}
 
+  if (!canUseCloudStorage(syncUserId)) return newVersion;
   try {
     const { error } = await upsertTableWithSchemaFallback('document_versions', [newVersion], 'id');
     if (error) {
@@ -2128,6 +2051,7 @@ export async function deleteDocumentVersion(
     saveVersionsToLocalStorage(versions.filter((v) => v.id !== versionId));
   } catch (err) {}
 
+  if (!canUseCloudStorage(syncUserId)) return true;
   try {
     await supabase
       .from('document_versions')
@@ -2143,6 +2067,7 @@ export function subscribeToDocumentVersionsChanges(
   onRemoteChange: (payload: any) => void
 ) {
   const syncUserId = resolveSyncUserId(userId);
+  if (!canUseCloudStorage(syncUserId)) return { unsubscribe: () => {} };
   try {
     return supabase
       .channel(`document-versions-${syncUserId}`)
@@ -2168,6 +2093,7 @@ export function subscribeToNotebooksChanges(
   onRemoteChange: (payload: any) => void
 ) {
   const syncUserId = resolveSyncUserId(userId);
+  if (!canUseCloudStorage(syncUserId)) return { unsubscribe: () => {} };
   try {
     const channel = supabase
       .channel(`jottings-${syncUserId}`)
@@ -2260,6 +2186,7 @@ export async function saveMindmapToNotebook(
     console.warn('Error saving local mindmap:', err);
   }
 
+  if (!canUseCloudStorage(syncUserId)) return true;
   try {
     const fullRow = {
       id: mindmapId,
@@ -2291,6 +2218,7 @@ export async function fetchNotebookMindmaps(
   const syncUserId = resolveSyncUserId(userId);
   const localList = getMindmapsFromLocalStorage().filter((m) => m.notebookId === notebookId);
 
+  if (!canUseCloudStorage(syncUserId)) return localList;
   try {
     const { data, error } = await supabase
       .from('mindmaps')
@@ -2334,6 +2262,7 @@ export function subscribeToMindmapsChanges(
   onRemoteChange: (payload: any) => void
 ) {
   const syncUserId = resolveSyncUserId(userId);
+  if (!canUseCloudStorage(syncUserId)) return { unsubscribe: () => {} };
   try {
     return supabase
       .channel(`mindmaps-${syncUserId}`)
@@ -2393,7 +2322,7 @@ export async function fetchUserWorkspaces(userId: string): Promise<Workspace[]> 
   const localOwned = getActiveVaultCacheOwner() === syncUserId;
   const localWs = localOwned ? getWorkspacesFromLocalStorage() : [];
 
-  if (!isAuthenticatedSyncUser(syncUserId)) {
+  if (!canUseCloudStorage(syncUserId)) {
     return localWs;
   }
 
@@ -2448,7 +2377,7 @@ export async function reconcileWorkspacesWithSupabase(
 ): Promise<{ workspaces: Workspace[]; confirmedSyncedIds: Set<string>; remoteFetchOk: boolean }> {
   const syncUserId = resolveSyncUserId(userId);
   const confirmedSyncedIds = new Set<string>();
-  if (!isAuthenticatedSyncUser(syncUserId)) {
+  if (!canUseCloudStorage(syncUserId)) {
     return { workspaces: localCandidates, confirmedSyncedIds, remoteFetchOk: false };
   }
 
@@ -2458,16 +2387,7 @@ export async function reconcileWorkspacesWithSupabase(
   const cursorMs = savedCursor ? Date.parse(savedCursor) : 0;
 
   try {
-    let query = supabase
-      .from('workspaces')
-      .select('*')
-      .eq('user_id', syncUserId);
-
-    if (deltaCursor) {
-      query = query.gt('updated_at', deltaCursor);
-    }
-
-    const { data, error } = await query.order('updated_at', { ascending: false });
+    const { data, error } = await fetchAllOwnedRows('workspaces', syncUserId, deltaCursor);
 
     if (error) {
       console.warn('Supabase workspaces reconcile notice:', error.message);
@@ -2537,10 +2457,9 @@ export async function reconcileWorkspacesWithSupabase(
 
     const nextCursor = computeNextSyncCursor([
       ...remoteWs.map((w) => w.updatedAt),
-      ...toPush.map((w) => w.updatedAt),
       savedCursor,
     ]);
-    writeSyncCursor(syncUserId, 'workspaces', nextCursor);
+    if (remoteWs.length || savedCursor) writeSyncCursor(syncUserId, 'workspaces', nextCursor);
 
     return { workspaces: merged, confirmedSyncedIds, remoteFetchOk: true };
   } catch (err) {
@@ -2573,7 +2492,7 @@ export async function saveUserWorkspace(
     }
   }
 
-  if (!isAuthenticatedSyncUser(syncUserId)) return false;
+  if (!canUseCloudStorage(syncUserId)) return false;
 
   try {
     const { fullWsPayload, coreWsPayload } = buildWorkspacePayloads(syncUserId, workspace);
@@ -2598,7 +2517,7 @@ export async function saveUserWorkspacesBatch(userId: string, workspaces: Worksp
   const valid = workspaces.filter((w) => w && w.id);
   if (valid.length === 0) return [];
   const syncUserId = resolveSyncUserId(userId);
-  if (!isAuthenticatedSyncUser(syncUserId)) return [];
+  if (!canUseCloudStorage(syncUserId)) return [];
   const payloads = valid.map((w) => buildWorkspacePayloads(syncUserId, w));
 
   try {
@@ -2633,7 +2552,7 @@ export async function deleteUserWorkspace(userId: string, workspaceId: string): 
     saveWorkspacesToLocalStorage(workspaces.filter((w) => w.id !== workspaceId));
   } catch (err) {}
 
-  if (!isAuthenticatedSyncUser(syncUserId)) return false;
+  if (!canUseCloudStorage(syncUserId)) return false;
 
   try {
     const { error } = await supabase
@@ -2656,6 +2575,7 @@ export function subscribeToWorkspacesChanges(
   onRemoteChange: (payload: any) => void
 ) {
   const syncUserId = resolveSyncUserId(userId);
+  if (!canUseCloudStorage(syncUserId)) return { unsubscribe: () => {} };
   try {
     const channel = supabase
       .channel(`workspaces-${syncUserId}`)
@@ -2731,7 +2651,7 @@ export async function fetchWorkspaceFiles(
   options?: { sinceIso?: string | null }
 ): Promise<WorkspaceFileRecord[]> {
   const syncUserId = resolveSyncUserId(userId);
-  if (!isAuthenticatedSyncUser(syncUserId)) return [];
+  if (!canUseCloudStorage(syncUserId)) return [];
   try {
     let query = supabase
       .from('workspace_files')
@@ -2768,7 +2688,7 @@ export async function saveWorkspaceFile(
 ): Promise<boolean> {
   if (!file.id) return false;
   const syncUserId = resolveSyncUserId(userId);
-  if (!isAuthenticatedSyncUser(syncUserId)) return false;
+  if (!canUseCloudStorage(syncUserId)) return false;
   try {
     const nowIso = new Date().toISOString();
     const fullRow: Record<string, any> = {
@@ -2811,7 +2731,7 @@ export async function saveWorkspaceFilesBatch(
 ): Promise<boolean> {
   if (files.length === 0) return true;
   const syncUserId = resolveSyncUserId(userId);
-  if (!isAuthenticatedSyncUser(syncUserId)) return false;
+  if (!canUseCloudStorage(syncUserId)) return false;
   try {
     const nowIso = new Date().toISOString();
     const rows = files.map((file) => ({
@@ -2855,10 +2775,13 @@ export async function deleteWorkspaceFile(
 ): Promise<boolean> {
   if (!fileId) return false;
   const syncUserId = resolveSyncUserId(userId);
-  if (!isAuthenticatedSyncUser(syncUserId)) return false;
+  if (!canUseCloudStorage(syncUserId)) return false;
   try {
     if (storagePath) {
-      await supabase.storage.from('jotting-files').remove([storagePath]).catch(() => {});
+      if (!storagePath.startsWith(syncUserId + '/')) return false;
+      const removed = await supabase.storage.from('jotting-files').remove([storagePath]);
+      if (removed.error) return false;
+      signedStorageUrlCache.delete(syncUserId + ':' + storagePath);
     }
     const { error } = await supabase
       .from('workspace_files')
@@ -2882,8 +2805,10 @@ export async function getSignedWorkspaceFileUrl(
   storagePath?: string | null,
   expiresInSeconds = 3600
 ): Promise<string | null> {
-  if (!storagePath || !isSupabaseConfigured) return null;
-  const cached = signedStorageUrlCache.get(storagePath);
+  if (!storagePath || !isSupabaseConfigured || !canUseCloudStorage(resolveSyncUserId())) return null;
+  const cacheKey = resolveSyncUserId() + ":" + storagePath;
+  expiresInSeconds = Math.max(60, Math.min(3600, Math.floor(expiresInSeconds) || 3600));
+  const cached = signedStorageUrlCache.get(cacheKey);
   if (cached && cached.expiresAtMs > Date.now() + 60_000) {
     return cached.url;
   }
@@ -2892,10 +2817,11 @@ export async function getSignedWorkspaceFileUrl(
       .from('jotting-files')
       .createSignedUrl(storagePath, expiresInSeconds);
     if (!error && data?.signedUrl) {
-      signedStorageUrlCache.set(storagePath, {
+      signedStorageUrlCache.set(cacheKey, {
         url: data.signedUrl,
-        expiresAtMs: Date.now() + Math.max(300, expiresInSeconds - 120) * 1000,
+        expiresAtMs: Date.now() + Math.max(0, expiresInSeconds - 30) * 1000,
       });
+      if (signedStorageUrlCache.size > 500) signedStorageUrlCache.delete(signedStorageUrlCache.keys().next().value!);
       return data.signedUrl;
     }
   } catch {}
@@ -2912,11 +2838,11 @@ export async function uploadFileToSupabaseStorage(
 ): Promise<{ publicUrl?: string; storagePath?: string; recordId: string; synced: boolean }> {
   const syncUserId = resolveSyncUserId(userId);
   const finalId = recordId || `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  if (!isAuthenticatedSyncUser(syncUserId)) {
+  if (!canUseCloudStorage(syncUserId) || getActiveVaultCacheOwner() !== syncUserId) {
     return { recordId: finalId, synced: false };
   }
   const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const storagePath = `${syncUserId}/${workspaceId || 'default'}/${Date.now()}-${safeName}`;
+  const storagePath = `${syncUserId}/${workspaceId || 'default'}/${generateSecureId('upload')}-${safeName}`;
   let signedUrl: string | undefined;
   let uploadedPath: string | undefined;
 
@@ -2925,7 +2851,7 @@ export async function uploadFileToSupabaseStorage(
       .from('jotting-files')
       .upload(storagePath, file, {
         cacheControl: '31536000',
-        upsert: true,
+        upsert: false,
         contentType: file.type || 'application/octet-stream',
       });
 
@@ -2942,6 +2868,8 @@ export async function uploadFileToSupabaseStorage(
     console.warn('Supabase Storage upload skipped:', err);
   }
 
+  if (!uploadedPath && textContent === undefined) return { recordId: finalId, synced: false };
+  if (getActiveVaultCacheOwner() !== syncUserId) return { recordId: finalId, synced: false };
   const sizeLabel = `${Math.max(0.1, file.size / 1024).toFixed(1)} KB`;
   const saved = await saveWorkspaceFile(syncUserId, {
     id: finalId,
@@ -2952,12 +2880,18 @@ export async function uploadFileToSupabaseStorage(
     mimeType: file.type || 'application/octet-stream',
     content: textContent ?? (uploadedPath ? `[Private Vault File: ${file.name}]` : undefined),
     storagePath: uploadedPath,
-    publicUrl: signedUrl,
+    // A signed URL is temporary access, not durable metadata.
+    publicUrl: undefined,
     sizeBytes: file.size,
     sizeLabel,
     isExpanded: true,
   });
 
+  if (!saved && uploadedPath) {
+    try { await supabase.storage.from('jotting-files').remove([uploadedPath]); } catch {}
+    signedStorageUrlCache.delete(syncUserId + ":" + uploadedPath);
+    return { recordId: finalId, synced: false };
+  }
   return { publicUrl: signedUrl, storagePath: uploadedPath, recordId: finalId, synced: saved };
 }
 
@@ -2966,6 +2900,7 @@ export function subscribeToWorkspaceFilesChanges(
   onRemoteChange: (payload: any) => void
 ) {
   const syncUserId = resolveSyncUserId(userId);
+  if (!canUseCloudStorage(syncUserId)) return { unsubscribe: () => {} };
   try {
     return supabase
       .channel(`workspace-files-db-${syncUserId}`)
@@ -3009,7 +2944,7 @@ export async function fetchUserComments(userId?: string): Promise<NoteComment[]>
   const syncUserId = resolveSyncUserId(userId);
   const localOwned = getActiveVaultCacheOwner() === syncUserId;
   const localComments = localOwned ? getCommentsFromLocalStorage() : [];
-  if (!isAuthenticatedSyncUser(syncUserId)) return localComments;
+  if (!canUseCloudStorage(syncUserId)) return localComments;
 
   try {
     const { data, error } = await supabase
@@ -3045,7 +2980,7 @@ export async function reconcileCommentsWithSupabase(
   options?: { forceFullSync?: boolean }
 ): Promise<NoteComment[]> {
   const syncUserId = resolveSyncUserId(userId);
-  if (!isAuthenticatedSyncUser(syncUserId)) return localComments;
+  if (!canUseCloudStorage(syncUserId)) return localComments;
   const savedCursor = !options?.forceFullSync ? readSyncCursor(syncUserId, 'comments') : null;
   const deltaCursor = localComments.length > 0 ? computeDeltaCursorWithSkew(savedCursor) : null;
   const isDeltaSync = Boolean(deltaCursor);
@@ -3091,7 +3026,11 @@ export async function reconcileCommentsWithSupabase(
       saveCommentsToLocalStorage(merged);
     }
     if (toPush.length > 0) {
-      await Promise.all(toPush.map((c) => saveUserComment(syncUserId, c, { skipLocalWrite: true })));
+      for (let offset = 0; offset < toPush.length; offset += 100) {
+        const batch = toPush.slice(offset, offset + 100);
+        const { error } = await upsertTableWithSchemaFallback('document_comments', batch.map(c => buildCommentRow(syncUserId, c, new Date().toISOString())), 'id');
+        if (error) throw error;
+      }
     }
     writeSyncCursor(
       syncUserId,
@@ -3102,6 +3041,25 @@ export async function reconcileCommentsWithSupabase(
   } catch {
     return localComments;
   }
+}
+
+function buildCommentRow(syncUserId: string, comment: NoteComment, nowIso: string) {
+  return {
+      id: comment.id,
+      user_id: syncUserId,
+      ...(isUuid(syncUserId) ? { auth_user_id: syncUserId } : {}),
+      doc_id: comment.docId || null,
+      block_id: comment.blockId || null,
+      author: comment.author || 'Reviewer',
+      avatar_color: comment.avatarColor || '#6366f1',
+      content: comment.content || '',
+      tag: comment.tag || 'Review',
+      selected_text: comment.selectedText || null,
+      is_resolved: Boolean(comment.isResolved),
+      replies: comment.replies || [],
+      updated_by: CLIENT_INSTANCE_ID,
+      updated_at: nowIso,
+    };
 }
 
 export async function saveUserComment(
@@ -3122,26 +3080,11 @@ export async function saveUserComment(
     } catch {}
   }
 
-  if (!isAuthenticatedSyncUser(syncUserId)) return false;
+  if (!canUseCloudStorage(syncUserId)) return false;
 
   try {
     const nowIso = new Date().toISOString();
-    const row: Record<string, any> = {
-      id: comment.id,
-      user_id: syncUserId,
-      ...(isUuid(syncUserId) ? { auth_user_id: syncUserId } : {}),
-      doc_id: comment.docId || null,
-      block_id: comment.blockId || null,
-      author: comment.author || 'Reviewer',
-      avatar_color: comment.avatarColor || '#6366f1',
-      content: comment.content || '',
-      tag: comment.tag || 'Review',
-      selected_text: comment.selectedText || null,
-      is_resolved: Boolean(comment.isResolved),
-      replies: comment.replies || [],
-      updated_by: CLIENT_INSTANCE_ID,
-      updated_at: nowIso,
-    };
+    const row = buildCommentRow(syncUserId, comment, nowIso);
     const { error } = await upsertTableWithSchemaFallback('document_comments', [row], 'id');
     if (error) {
       return false;
@@ -3158,7 +3101,7 @@ export async function deleteUserComment(userId: string, commentId: string): Prom
   try {
     saveCommentsToLocalStorage(getCommentsFromLocalStorage().filter((c) => c.id !== commentId));
   } catch {}
-  if (!isAuthenticatedSyncUser(syncUserId)) return false;
+  if (!canUseCloudStorage(syncUserId)) return false;
 
   try {
     const { error } = await supabase
@@ -3181,6 +3124,7 @@ export function subscribeToCommentsChanges(
   onRemoteChange: (payload: any) => void
 ) {
   const syncUserId = resolveSyncUserId(userId);
+  if (!canUseCloudStorage(syncUserId)) return { unsubscribe: () => {} };
   try {
     return supabase
       .channel(`document-comments-${syncUserId}`)
@@ -3281,8 +3225,8 @@ export async function fetchUserAppState(
   options?: { forceFullSync?: boolean }
 ): Promise<UserAppStatePayload | null> {
   const syncUserId = resolveSyncUserId(userId);
-  if (!isAuthenticatedSyncUser(syncUserId)) return null;
   const localFallback = getLocalAppStateFallback(syncUserId);
+  if (!canUseCloudStorage(syncUserId)) return localFallback;
   if (missingCloudTables.has('user_app_state')) {
     return localFallback;
   }
@@ -3323,8 +3267,8 @@ export async function saveUserAppState(
   state: Partial<UserAppStatePayload>
 ): Promise<boolean> {
   const syncUserId = resolveSyncUserId(userId);
-  if (!isAuthenticatedSyncUser(syncUserId)) return false;
   saveLocalAppStateFallback(syncUserId, state);
+  if (!canUseCloudStorage(syncUserId)) return false;
   try {
     const nowIso = state.updatedAt || new Date().toISOString();
     const row: Record<string, any> = {
@@ -3364,6 +3308,7 @@ export function subscribeToUserAppStateChanges(
   onRemoteChange: (payload: any) => void
 ) {
   const syncUserId = resolveSyncUserId(userId);
+  if (!canUseCloudStorage(syncUserId)) return { unsubscribe: () => {} };
   try {
     return supabase
       .channel(`user-app-state-${syncUserId}`)
@@ -3386,7 +3331,7 @@ export function subscribeToUserAppStateChanges(
 // ============================================================================
 // Offline Sync Queue Processor (Handles ALL entity domains on reconnect / boot)
 // ============================================================================
-const MAX_ONLINE_OFFLINE_QUEUE_ATTEMPTS = 6;
+const MAX_OFFLINE_RETRY_DELAY_MS = 300_000;
 
 let activeOfflineQueueFlushPromise: Promise<{
   processed: number;
@@ -3398,7 +3343,10 @@ let activeOfflineQueueFlushPromise: Promise<{
 async function runFlushOfflineSyncQueue(
   explicitUserId?: string
 ): Promise<{ processed: number; failed: number; dropped: number; remaining: OfflineAction[] }> {
+  const owner = getActiveVaultCacheOwner();
+  const requestedOwner = resolveSyncUserId(explicitUserId);
   const queue = getOfflineQueue();
+  if (!owner || requestedOwner !== owner) return { processed: 0, failed: 0, dropped: 0, remaining: queue };
   if (!queue || queue.length === 0) {
     return { processed: 0, failed: 0, dropped: 0, remaining: [] };
   }
@@ -3418,25 +3366,17 @@ async function runFlushOfflineSyncQueue(
   let failed = 0;
   let dropped = 0;
 
-  for (const action of queue) {
-    if (!isValidOfflineAction(action)) {
-      dropped++;
-      continue;
+  const ordered = [...queue].sort((a, b) => Number(b.type === 'SAVE_WORKSPACE') - Number(a.type === 'SAVE_WORKSPACE'));
+  for (const action of ordered) {
+    if (getActiveVaultCacheOwner() !== owner) return { processed, failed, dropped, remaining: queue };
+    if (!isValidOfflineAction(action)) { dropped++; continue; }
+    if (action.userId !== owner) { remaining.push(action); failed++; continue; }
+    const delay = Math.min(MAX_OFFLINE_RETRY_DELAY_MS, 1000 * 2 ** Math.min(action.attempts || 0, 9));
+    if (action.lastAttemptAt && Date.now() - Date.parse(action.lastAttemptAt) < delay) {
+      remaining.push(action); failed++; continue;
     }
-
-    if (
-      explicitUserId &&
-      isAuthenticatedSyncUser(explicitUserId) &&
-      action.userId &&
-      isAuthenticatedSyncUser(action.userId) &&
-      action.userId !== explicitUserId
-    ) {
-      dropped++;
-      continue;
-    }
-
-    const syncUserId = resolveSyncUserId(explicitUserId || action.userId);
-    if (!isAuthenticatedSyncUser(syncUserId)) {
+    const syncUserId = owner;
+    if (!canUseCloudStorage(syncUserId)) {
       remaining.push(action);
       continue;
     }
@@ -3458,7 +3398,7 @@ async function runFlushOfflineSyncQueue(
           break;
         case 'DELETE_DOC':
           if (action.entityId || action.docData?.id) {
-            ok = await deleteUserNotebook(syncUserId, action.entityId || action.docData!.id);
+            ok = await deleteUserNotebook(syncUserId, action.entityId || action.docData!.id, action.payload?.expectedRevision ?? action.docData?.revision);
           }
           break;
         case 'SAVE_WORKSPACE':
@@ -3545,30 +3485,18 @@ async function runFlushOfflineSyncQueue(
 
     if (ok) {
       processed++;
-    } else if (unrecoverableOptionalTable) {
-      // Optional table (e.g. user_app_state / document_comments) is not provisioned in Supabase yet;
-      // local state is already persisted cleanly so do not trap the user in an infinite retry banner.
-      dropped++;
-    } else if (!isOnline()) {
-      remaining.push(action);
     } else {
-      const nextAttempts = (action.attempts || 0) + 1;
-      if (nextAttempts >= MAX_ONLINE_OFFLINE_QUEUE_ATTEMPTS) {
-        console.warn(
-          `Dropping unrecoverable queued offline action ${action.type} (${action.entityId || 'unknown'}) after ${nextAttempts} failed online attempts.`
-        );
-        dropped++;
-      } else {
-        failed++;
-        remaining.push({
-          ...action,
-          attempts: nextAttempts,
-          lastAttemptAt: new Date().toISOString(),
-          lastError: lastCloudSyncIssue?.message || action.lastError,
-        });
-      }
+      failed++;
+      remaining.push({
+        ...action,
+        attempts: Math.min((action.attempts || 0) + 1, 1000),
+        lastAttemptAt: new Date().toISOString(),
+        lastError: unrecoverableOptionalTable ? 'Required cloud table unavailable' : lastCloudSyncIssue?.message || action.lastError,
+      });
     }
   }
+
+  if (getActiveVaultCacheOwner() !== owner) return { processed, failed, dropped, remaining: queue };
 
   // Preserve any newer actions enqueued concurrently while this flush ran
   const latestQueueNow = getOfflineQueue();
@@ -3940,6 +3868,7 @@ export async function publishDocumentForViewer(
   expiresAt: string;
 } | null> {
   const syncUserId = resolveSyncUserId(userId);
+  if (!canUseCloudStorage(syncUserId)) return null;
   const shareScope: 'file' | 'tree' = options?.scope === 'tree' ? 'tree' : 'file';
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -4075,7 +4004,7 @@ export async function publishDocumentForViewer(
   } catch {}
 
   let syncedIds: string[] = [];
-  if (isAuthenticatedSyncUser(syncUserId)) {
+  if (canUseCloudStorage(syncUserId)) {
     syncedIds = await saveUserNotebooksBatch(syncUserId, updatedDocs);
   }
   const syncedToCloud = updatedDocs.length > 0 && syncedIds.length === updatedDocs.length;
@@ -4157,7 +4086,7 @@ export async function unpublishDocumentShare(
     } catch {}
 
     let syncedIds: string[] = [];
-    if (isAuthenticatedSyncUser(syncUserId)) {
+    if (canUseCloudStorage(syncUserId)) {
       syncedIds = await saveUserNotebooksBatch(syncUserId, updatedDocs);
     }
     const syncedToCloud = updatedDocs.length > 0 && syncedIds.length === updatedDocs.length;
@@ -4586,9 +4515,9 @@ export async function cloneSharedDocumentToUserWorkspace(
   targetUser: UnisonUser,
   sourceDoc: JotDocument
 ): Promise<JotDocument | null> {
-  if (!targetUser?.id || !sourceDoc || !isAuthenticatedSyncUser(targetUser.id)) return null;
+  if (!targetUser?.id || !sourceDoc || !canUseCloudStorage(targetUser.id)) return null;
   const syncUserId = resolveSyncUserId(targetUser.id);
-  setActiveVaultCacheOwner(syncUserId);
+  await setActiveVaultCacheOwner(syncUserId);
   const nowIso = new Date().toISOString();
 
   // Resolve target user's primary workspace (or create one if empty) and link cloned doc ID
@@ -4665,6 +4594,7 @@ export async function cloneSharedDocumentToUserWorkspace(
   const clonedDoc: JotDocument = {
     ...JSON.parse(JSON.stringify(sourceDoc)),
     id: clonedDocId,
+    revision: undefined,
     title: `${cleanTitle} (Remix)`,
     author: targetUser.name || targetUser.email?.split('@')[0] || 'Workspace Member',
     workspaceId: targetWorkspaceId,
@@ -4909,6 +4839,8 @@ export interface UsageSummaryData {
 export interface ServerAuthCapabilities {
   authenticated: boolean;
   email: string | null;
+  userId: string | null;
+  cloudPlan: PlanTier;
   isDeveloper: boolean;
   isAdmin: boolean;
   isProGranted: boolean;
@@ -4917,6 +4849,8 @@ export interface ServerAuthCapabilities {
 const EMPTY_CAPABILITIES: ServerAuthCapabilities = {
   authenticated: false,
   email: null,
+  userId: null,
+  cloudPlan: 'free',
   isDeveloper: false,
   isAdmin: false,
   isProGranted: false,
@@ -4965,7 +4899,7 @@ export async function syncServerAuthCapabilities(
     return { ...EMPTY_CAPABILITIES };
   }
 
-  const reqKey = `${normalizedToken.slice(-16)}:${normalizedExpectedEmail || ''}`;
+  const reqKey = `${normalizedToken}:${normalizedExpectedEmail || ''}`;
   if (inFlightCapabilitiesKey === reqKey && inFlightCapabilitiesPromise) {
     return inFlightCapabilitiesPromise;
   }
@@ -4982,11 +4916,13 @@ export async function syncServerAuthCapabilities(
         credentials: 'same-origin',
       });
       if (!res.ok) {
+        if (inFlightCapabilitiesKey !== reqKey) return { ...EMPTY_CAPABILITIES };
         serverAuthCapabilities = { ...EMPTY_CAPABILITIES };
         dispatchCapabilitiesUpdated();
         return { ...EMPTY_CAPABILITIES };
       }
       const data = await res.json();
+      if (inFlightCapabilitiesKey !== reqKey) return { ...EMPTY_CAPABILITIES };
       const verifiedEmail = data?.email ? String(data.email).trim().toLowerCase() : null;
       const emailMatches =
         !normalizedExpectedEmail || !verifiedEmail || verifiedEmail === normalizedExpectedEmail;
@@ -4995,6 +4931,8 @@ export async function syncServerAuthCapabilities(
           ? {
               authenticated: true,
               email: verifiedEmail,
+              userId: typeof data.userId === 'string' ? data.userId : null,
+              cloudPlan: ['pro','team','developer'].includes(data.cloudPlan) ? data.cloudPlan : 'free',
               isDeveloper: Boolean(data.isDeveloper),
               isAdmin: Boolean(data.isAdmin),
               isProGranted: Boolean(data.isProGranted),
@@ -5003,7 +4941,8 @@ export async function syncServerAuthCapabilities(
       dispatchCapabilitiesUpdated();
       return { ...serverAuthCapabilities };
     } catch {
-      return { ...serverAuthCapabilities };
+      if (inFlightCapabilitiesKey === reqKey) { serverAuthCapabilities = { ...EMPTY_CAPABILITIES }; dispatchCapabilitiesUpdated(); }
+      return { ...EMPTY_CAPABILITIES };
     } finally {
       if (inFlightCapabilitiesKey === reqKey) {
         inFlightCapabilitiesKey = null;
@@ -5047,7 +4986,7 @@ export function getPlanStorageLimitBytes(
   // Specific per-user caps bounded within the 60% shared user storage pool (300 MB collective)
   if (planTier === 'team') return 30 * 1024 * 1024; // 30 MB per Team user
   if (planTier === 'pro' || isProGrantedAccount(userEmail)) return 15 * 1024 * 1024; // 15 MB per Pro user
-  return 5 * 1024 * 1024; // 5 MB per Free user
+  return 0; // Free accounts have no cloud allocation
 }
 
 export function formatBytesCompact(bytes: number): string {
@@ -5122,7 +5061,7 @@ export async function updateUserProfile(
 }
 
 export async function fetchWorkspaceMembers(workspaceId: string): Promise<WorkspaceMember[]> {
-  if (!workspaceId) return [];
+  if (!workspaceId || !canUseCloudStorage(resolveSyncUserId())) return [];
   try {
     const headers = await getSupabaseAuthHeaders();
     const res = await fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/members`, {
@@ -5206,6 +5145,7 @@ export async function removeWorkspaceMember(workspaceId: string, memberId: strin
 }
 
 export async function fetchUsageSummary(): Promise<UsageSummaryData | null> {
+  if (!canUseCloudStorage(resolveSyncUserId())) return null;
   try {
     const headers = await getSupabaseAuthHeaders();
     const res = await fetch('/api/usage/summary', { headers });
@@ -5222,7 +5162,7 @@ export async function recordUsageEvent(
   workspaceId?: string,
   resourceId?: string
 ): Promise<void> {
-  if (!isSupabaseConfigured || !userId) return;
+  if (!isSupabaseConfigured || !canUseCloudStorage(userId)) return;
   try {
     await supabase.from('usage_events').insert({
       user_id: userId,
@@ -5654,7 +5594,7 @@ export async function deleteAccountAndData(
       body: JSON.stringify({ confirmEmail, confirmationPhrase }),
     });
     const json = await res.json();
-    if (!res.ok) {
+    if (!res.ok || json.deleted !== true || json.authUserDeleted !== true) {
       return { deleted: false, error: json.error || 'Account deletion failed.' };
     }
     try {

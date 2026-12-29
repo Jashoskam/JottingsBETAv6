@@ -6,6 +6,7 @@ import { trySolveEquationLocally } from '../utils/latexSolver';
 import { sanitizeRichHtml, sanitizeSafeUrl } from '../utils/htmlSanitizer';
 import {
   clearServerAuthCapabilities,
+  canUseCloudStorage,
   getServerAuthCapabilities,
   isDeveloperAccount,
   isProGrantedAccount,
@@ -88,6 +89,21 @@ describe('Security Hardening Safeguards', () => {
 
       clearServerAuthCapabilities();
       expect(isDeveloperAccount('dev@example.com')).toBe(false);
+    });
+
+    it('only enables storage for the verified paid user ID and disables on downgrade', async () => {
+      const uid = '55555555-5555-4555-8555-555555555555';
+      const reply = (cloudPlan: string) => vi.fn(async () => new Response(JSON.stringify({
+        authenticated: true, email: 'paid@example.com', userId: uid, cloudPlan,
+      }), { status: 200 })) as any;
+      expect(canUseCloudStorage(uid)).toBe(false);
+      globalThis.fetch = reply('pro');
+      await syncServerAuthCapabilities('paid-token', 'paid@example.com');
+      expect(canUseCloudStorage(uid)).toBe(true);
+      expect(canUseCloudStorage('44444444-4444-4444-8444-444444444444')).toBe(false);
+      globalThis.fetch = reply('free');
+      await syncServerAuthCapabilities('paid-token', 'paid@example.com');
+      expect(canUseCloudStorage(uid)).toBe(false);
     });
 
     it('rejects capability sync if expectedEmail disagrees with server-verified email', async () => {

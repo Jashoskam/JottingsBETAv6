@@ -1,0 +1,36 @@
+.localLabs{position:fixed;inset:0;overflow:auto;background:#101211;color:#f7f9f4;font:15px/1.5 system-ui;color-scheme:dark;--edge:#363a37;--lime:#cdf46a}
+.localLabs :is(header,nav,.labRow){display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.localLabs header{padding:14px 3vw;border-bottom:1px solid var(--edge)}
+.localLabs header strong{letter-spacing:-.04em;font-size:21px;margin-left:8px}
+.localLabs small{margin-right:auto;color:var(--lime)}
+.localLabs a{color:var(--lime)}
+.localLabs :is(button,select){border:1px solid var(--edge);background:#202421;color:inherit;border-radius:30px;padding:8px 14px;cursor:pointer;font-size:14px;min-height:42px}
+.localLabs :is(button:hover,button[aria-pressed=true],button.primary){background:var(--lime);color:#101211}
+.localLabs button:disabled{opacity:.45;cursor:default}
+.labGrid{display:grid;grid-template-columns:minmax(325px,29%) minmax(0,1fr)}
+.localLabs aside,.labStage{min-width:0;padding:24px;overflow:auto;height:calc(100dvh - 74px)}
+.localLabs aside{background:#171a18;border-right:1px solid var(--edge)}
+.localLabs fieldset{border:0;min-width:0;padding:0;margin:0}
+.localLabs h2{font-size:21px;letter-spacing:-.025em;font-weight:600}
+.localLabs p{font-size:14px;color:#bdc4bf;margin:10px 0 15px;overflow-wrap:anywhere}
+.localLabs label{display:block;font-size:14px;margin:15px 0;flex:1;min-width:0}
+.localLabs :is(input,textarea){display:block;width:100%;border-radius:10px;border:1px solid #515753;background:#111312;padding:9px;font-size:16px;margin-top:5px;color:inherit}
+.localLabs input[type=color]{height:44px;padding:4px}
+.localLabs :focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+.localLabs :is(article,details,pre){padding:14px;margin:14px 0;background:#202421;border-radius:12px;overflow-wrap:anywhere}
+.localLabs summary{cursor:pointer}
+.localLabs pre{white-space:pre-wrap;font-size:13px}
+.labStage{background:radial-gradient(#262a27 1px,transparent 1px) 0 0/20px 20px}
+.labStage :is(iframe,img){display:block;width:100%;height:calc(100dvh - 235px);object-fit:contain;border:0;border-radius:16px}
+.labStage section{max-width:730px;margin:auto}
+.labStage video{width:100%;max-height:350px;margin:10px auto;background:black}
+@media(max-width:760px){
+.labGrid{display:block}
+.localLabs aside,.labStage{height:auto;padding:18px}
+.localLabs header{position:sticky;top:0;background:#101211;z-index:2}
+.localLabs small{display:none}
+.localLabs header strong{flex:1}
+.localLabs nav{gap:4px}
+.localLabs nav button{padding:8px}
+.labStage :is(iframe,img){min-height:480px}
+}

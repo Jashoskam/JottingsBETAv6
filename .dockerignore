@@ -10,3 +10,6 @@ tmp
 .env.*
 !.env.example
 .jottinglabs-*
+
+state
+release-desktop

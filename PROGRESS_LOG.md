@@ -50,3 +50,8 @@
 ---
 
 *Log maintained for GitHub history tracking. Append new milestone entries chronologically above/below as features ship.*
+
+### 28 December 2026 — Phase 5 launch-candidate hardening
+Applied strict CAS batch/guarded deletion, transaction-backed local persistence and owner-scoped auxiliary data, quota ledger, retry-safe account erasure, paginated sync/export, bounded hosted compute, stable desktop origin and offline PWA shell. Free vault storage remains local; Redis remains optional. Dependency-free runtime suite: 23/23 passed. Full CI/build, SQL staging, browser and desktop testing are not verified; five preflight requirements missing in this environment. See PRODUCTION_READINESS.md for remaining release gates and intentional feature restrictions.
+
+Phase 5 follow-up on 28 December 2026. TypeScript, 147 application tests, 24 runtime tests, production build and local PGlite CAS/quota/erasure/billing checks passed. Added conflict review, Razorpay integration, CI race and recovery jobs. Packaged an unsigned macOS arm64 candidate. Live staging, GUI recovery, merchant test-mode payment, signing and deployment remain unverified.

@@ -1,19 +1,24 @@
+import { registerBilling } from './src/server/billing';
+import { createResourceBudget } from './src/server/resourceBudget';
+import { assertProductionState } from "./src/server/stateIntegrity";
+import { fetchPinnedPublicUrl, resolvePublicEndpoint } from "./src/server/publicHttp";
+import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
+import { getRunnerWorker, nativeLanguage, runnerFailure, normalizeWorkerResult, readBoundedJson, isPrivilegedSupabaseKey, canonicalWorkspaceOwner, memberCanReadWorkspace } from "./src/server/productionRuntime";
 import http from "http";
 import path from "path";
 import fs from "fs";
 import os from "os";
-import net from "net";
 import dns from "dns/promises";
 import crypto from "crypto";
 import { exec, spawn } from "child_process";
 import { promisify } from "util";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
-import dotenv from "dotenv";
 import JSZip from "jszip";
 import helmet from "helmet";
 import cors from "cors";
-import rateLimit from "express-rate-limit";
+import { distributedRateLimit } from "./src/server/distributedRateLimit";
+import { cachedAggregate, redisKey } from "./src/server/redisCache";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { registerCmsRoutes } from "./src/server/cmsRoutes";
@@ -61,6 +66,8 @@ import {
   getOrCreateUserProfile,
   getOwnerLivePosts,
   getPublicLiveFeed,
+  getLiveContentOwner,
+  getPublicFeedCandidateOwners,
   getPublicProfileByHandle,
   publishLiveJotting,
   publishLiveWorkspace,
@@ -71,11 +78,21 @@ import {
 
 const execAsync = promisify(exec);
 
-dotenv.config();
+if (typeof __filename !== "undefined" && path.basename(__filename).endsWith(".cjs")) {
+  process.env.NODE_ENV = "production";
+}
+
 hardenServerSecretPermissions(process.cwd());
+if (process.env.JOTTINGS_STATE_DIR) {
+  fs.mkdirSync(process.env.JOTTINGS_STATE_DIR, { recursive: true, mode: 0o700 });
+  hardenServerSecretPermissions(process.env.JOTTINGS_STATE_DIR);
+}
+
+if (process.env.NODE_ENV === "production") assertProductionState(process.env.JOTTINGS_STATE_DIR || process.cwd());
 
 const app = express();
-app.set("trust proxy", 1);
+app.disable("x-powered-by");
+app.set("trust proxy", process.env.NODE_ENV === "production" ? 1 : false);
 app.use(requestCorrelationMiddleware);
 
 const portArgIndex = process.argv.indexOf("--port");
@@ -115,7 +132,7 @@ const RAW_SUPABASE_PUBLISHABLE_KEY =
   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
   "";
-const SUPABASE_PUBLISHABLE_KEY = isPlaceholderSupabaseKey(RAW_SUPABASE_PUBLISHABLE_KEY)
+const SUPABASE_PUBLISHABLE_KEY = isPlaceholderSupabaseKey(RAW_SUPABASE_PUBLISHABLE_KEY) || isPrivilegedSupabaseKey(normalizeSupabaseValue(RAW_SUPABASE_PUBLISHABLE_KEY))
   ? ""
   : normalizeSupabaseValue(RAW_SUPABASE_PUBLISHABLE_KEY);
 
@@ -163,7 +180,7 @@ async function logServerUsageEvent(
 ) {
   try {
     const sb = getSupabaseServerClient(req.authToken);
-    if (!sb || !req.authUser?.id) return;
+    if (!sb || !req.authUser?.id || await getRequestCloudPlan(req) === "free") return;
     await sb.from("usage_events").insert({
       user_id: req.authUser.id,
       action_type: actionType,
@@ -207,7 +224,8 @@ app.use(
         objectSrc: ["'none'"],
         baseUri: ["'self'"],
         upgradeInsecureRequests: null,
-        frameAncestors: [
+        formAction: ["'self'"],
+        frameAncestors: process.env.NODE_ENV === 'production' ? ["'self'"] : [
           "'self'",
           "https://aistudio.google.com",
           "https://*.google.com",
@@ -303,7 +321,7 @@ const globalCors = cors((req, callback) => {
     (hostname.endsWith(".onrender.com") || hostname.endsWith(".run.app"));
 
   if (
-    isSameOriginHost ||
+    (process.env.NODE_ENV !== "production" && isSameOriginHost) ||
     (configuredAppOrigin && exactOrigin === configuredAppOrigin) ||
     (renderExternalOrigin && exactOrigin === renderExternalOrigin) ||
     isConfiguredDomain ||
@@ -332,12 +350,23 @@ app.use((req, res, next) => {
   return globalCors(req, res, next);
 });
 
+app.use("/api", distributedRateLimit("api:ip", {
+  windowMs: 60_000, max: 300, standardHeaders: true, legacyHeaders: false,
+  skip: req => (req.path === "/health" && req.query.deep !== "true") || req.method === "OPTIONS",
+  message: { error: "Too many API requests. Try again shortly." },
+}));
+app.use("/api/billing/webhook", express.raw({ type: "application/json", limit: "256kb" }));
 app.use("/api/ai/transcribe", express.json({ limit: "25mb" }));
+app.use("/api/ai/chat/stream", express.json({ limit: "8mb" }));
+app.use("/api/ai", express.json({ limit: "512kb" }));
+app.use(["/api/code/execute", "/api/showcase/execute"], express.json({ limit: "256kb" }));
 app.use(express.json({ limit: "12mb" }));
-app.use(createEgressMeteringMiddleware());
+const hostedFileStateEnabled = process.env.NODE_ENV !== "production" || process.env.JOTTINGS_DURABLE_STATE === "true";
+if (!hostedFileStateEnabled) app.use(["/api/live", "/api/profiles/me"], (_req, res) => res.status(503).json({ error: "Hosted publishing is disabled on this deployment." }));
+if (hostedFileStateEnabled) app.use(createEgressMeteringMiddleware());
 
 // Rate Limiters
-const aiRateLimiter = rateLimit({
+const aiRateLimiter = distributedRateLimit("server:aiRateLimiter", {
   windowMs: 60 * 1000,
   max: 40,
   standardHeaders: true,
@@ -345,7 +374,7 @@ const aiRateLimiter = rateLimit({
   message: { error: "Rate limit exceeded for AI requests. Please wait a moment and try again." },
 });
 
-const execRateLimiter = rateLimit({
+const execRateLimiter = distributedRateLimit("server:execRateLimiter", {
   windowMs: 60 * 1000,
   max: 25,
   standardHeaders: true,
@@ -353,7 +382,47 @@ const execRateLimiter = rateLimit({
   message: { error: "Rate limit exceeded for code execution. Please wait a moment." },
 });
 
-const publicReadRateLimiter = rateLimit({
+const accountAiRateLimiter = distributedRateLimit("account:ai", {
+  windowMs: 60_000, max: 20, standardHeaders: true, legacyHeaders: false,
+  keyGenerator: req => (req as AuthenticatedRequest).authUser?.id || "local-development",
+});
+const accountExecRateLimiter = distributedRateLimit("account:exec", {
+  windowMs: 60_000, max: 15, standardHeaders: true, legacyHeaders: false,
+  keyGenerator: req => (req as AuthenticatedRequest).authUser?.id || "local-development",
+});
+// Conservative launch defaults, process-local unless a distributed budget is implemented.
+function budgetSetting(name: string, fallback: number) {
+  const value = process.env[name];
+  if (value === undefined || !/^\d+$/.test(value)) return fallback;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed <= 100_000 ? parsed : fallback;
+}
+const aiBudget = createResourceBudget(budgetSetting("HOSTED_AI_DAILY_REQUESTS", 300), 4);
+const executionBudget = createResourceBudget(budgetSetting("HOSTED_CODE_DAILY_REQUESTS", 200), 3);
+function resourceAdmission(budget: ReturnType<typeof createResourceBudget>) {
+  return (_req: Request, res: Response, next: NextFunction) => {
+    const lease = budget.acquire();
+    if (!lease) return res.status(429).json({ error: "Hosted service budget exhausted or busy. Try again later." });
+    res.once("finish", lease.release);
+    res.once("close", () => {
+      // A cancelled HTTP connection may not cancel the upstream operation.
+      const timer = setTimeout(lease.release, 120_000);
+      timer.unref();
+    });
+    return next();
+  };
+}
+const aiDailyLimiter = distributedRateLimit("account:ai:daily", {
+  windowMs: 86_400_000, max: 50, standardHeaders: true, legacyHeaders: false,
+  keyGenerator: req => (req as AuthenticatedRequest).authUser?.id || "local-development",
+});
+const execDailyLimiter = distributedRateLimit("account:exec:daily", {
+  windowMs: 86_400_000, max: 40, standardHeaders: true, legacyHeaders: false,
+  keyGenerator: req => (req as AuthenticatedRequest).authUser?.id || "local-development",
+});
+const admitAI = resourceAdmission(aiBudget);
+const admitExecution = resourceAdmission(executionBudget);
+const publicReadRateLimiter = distributedRateLimit("server:publicReadRateLimiter", {
   windowMs: 60 * 1000,
   max: 120,
   standardHeaders: true,
@@ -361,7 +430,7 @@ const publicReadRateLimiter = rateLimit({
   message: { error: "Too many document read requests. Please try again shortly." },
 });
 
-const publicExecRateLimiter = rateLimit({
+const publicExecRateLimiter = distributedRateLimit("server:publicExecRateLimiter", {
   windowMs: 60 * 1000,
   max: 20,
   standardHeaders: true,
@@ -379,8 +448,10 @@ const publicExecRateLimiter = rateLimit({
 interface AuthenticatedRequest extends Request {
   authUser?: { id: string; email?: string };
   authToken?: string;
+  cloudPlan?: CloudPlan;
 }
 
+const tokenVerifications = new Map<string, Promise<{ id: string; email?: string } | null>>();
 const verifiedTokenCache = new Map<string, { user: { id: string; email?: string }; expiresAt: number }>();
 
 async function verifySupabaseJwt(token: string): Promise<{ id: string; email?: string } | null> {
@@ -393,12 +464,17 @@ async function verifySupabaseJwt(token: string): Promise<{ id: string; email?: s
     return cached.user;
   }
 
+  const existing = tokenVerifications.get(hash);
+  if (existing) return existing;
+  const verification = (async () => {
   try {
     const resp = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
       headers: {
         Authorization: `Bearer ${token}`,
         apikey: apiKey,
       },
+      signal: AbortSignal.timeout(8000),
+      redirect: "error",
     });
     if (!resp.ok) return null;
     const userData: any = await resp.json();
@@ -413,6 +489,10 @@ async function verifySupabaseJwt(token: string): Promise<{ id: string; email?: s
   } catch {
     return null;
   }
+  })();
+  tokenVerifications.set(hash, verification);
+  try { return await verification; } finally { tokenVerifications.delete(hash); }
+
 }
 
 async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -475,6 +555,8 @@ async function optionalAuth(req: AuthenticatedRequest, _res: Response, next: Nex
   return next();
 }
 
+registerBilling(app, requireAuth, () => SUPABASE_SECRET_KEY ? getSupabaseServerClient() : null);
+
 // Initialize Google Gen AI
 const getAiClient = () => {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -484,6 +566,7 @@ const getAiClient = () => {
   return new GoogleGenAI({
     apiKey: apiKey || "",
     httpOptions: {
+      timeout: 90_000,
       headers: {
         "User-Agent": "aistudio-build",
       },
@@ -498,14 +581,14 @@ app.get("/api/ai/status", (_req, res) => {
     hasApiKey: !!apiKey && apiKey.trim().length > 0,
     model: GEMINI_MODEL,
     provider: "Google GenAI SDK",
-    status: apiKey ? "connected" : "missing_api_key",
+    status: apiKey ? "configured" : "missing_api_key",
     message: apiKey
-      ? `Gemini API server-side integration active (${GEMINI_MODEL}).`
+      ? `Gemini API key configured (${GEMINI_MODEL}); connectivity not verified.`
       : "GEMINI_API_KEY is not configured on the server.",
   });
 });
 
-app.post("/api/ai/parse-course-curriculum", aiRateLimiter, requireAuth, async (req, res) => {
+app.post("/api/ai/parse-course-curriculum", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req, res) => {
   try {
     const { rawText, customCourseTitle } = req.body;
     if (!rawText || !rawText.trim()) {
@@ -633,6 +716,7 @@ Tasks:
 
 Return JSON according to schema.`,
         config: {
+        maxOutputTokens: 8192,
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -688,7 +772,7 @@ Return JSON according to schema.`,
   }
 });
 
-app.post("/api/ai/generate-flashcards", aiRateLimiter, requireAuth, async (req, res) => {
+app.post("/api/ai/generate-flashcards", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req, res) => {
   try {
     const { content } = req.body;
     if (!content) {
@@ -704,6 +788,7 @@ Document Content:
 ${content}
 `,
       config: {
+        maxOutputTokens: 8192,
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.ARRAY,
@@ -730,7 +815,7 @@ ${content}
 });
 
 // AI Auto-Tagging & Workspace Assignment Service
-app.post("/api/ai/suggest-metadata", aiRateLimiter, requireAuth, async (req, res) => {
+app.post("/api/ai/suggest-metadata", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req, res) => {
   try {
     const { title, content, existingWorkspaces = [] } = req.body;
     if (!title && !content) {
@@ -760,6 +845,7 @@ Provide:
 3. contentSummary: A clear 1-2 sentence executive summary of the document.
 4. rationale: A short 1-sentence reason for these suggestions.`,
       config: {
+        maxOutputTokens: 8192,
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
@@ -814,7 +900,7 @@ Provide:
 });
 
 // AI Related Documents & Linked Concepts Suggestion Service
-app.post("/api/ai/suggest-related-concepts", aiRateLimiter, requireAuth, async (req, res) => {
+app.post("/api/ai/suggest-related-concepts", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req, res) => {
   try {
     const { document: currentDoc, allDocuments = [] } = req.body;
     if (!currentDoc || (!currentDoc.title && !currentDoc.content)) {
@@ -848,6 +934,7 @@ Tasks:
 
 Return JSON according to schema.`,
       config: {
+        maxOutputTokens: 8192,
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
@@ -962,7 +1049,7 @@ Return JSON according to schema.`,
   }
 });
 
-app.post("/api/ai/fix-latex", aiRateLimiter, requireAuth, async (req, res) => {
+app.post("/api/ai/fix-latex", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req, res) => {
   try {
     const { math, error, displayMode = true } = req.body;
     if (!math) {
@@ -997,6 +1084,7 @@ Return a valid JSON object matching this schema:
   "explanation": "short 1-sentence explanation of what was corrected"
 }`,
       config: {
+        maxOutputTokens: 8192,
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
@@ -1020,7 +1108,7 @@ Return a valid JSON object matching this schema:
   }
 });
 
-app.post("/api/ai/solve-equation", aiRateLimiter, requireAuth, async (req, res) => {
+app.post("/api/ai/solve-equation", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req, res) => {
   try {
     const { equation, prompt } = req.body;
     if (!equation) {
@@ -1046,6 +1134,7 @@ Task:
 
 Return JSON according to the schema.`,
       config: {
+        maxOutputTokens: 8192,
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
@@ -1113,7 +1202,7 @@ const chatStreamSchema = z.object({
 });
 
 // Streaming Gemini 4 Copilot Endpoint (Multi-turn + Multimodal + Web Search Grounding)
-app.post("/api/ai/chat/stream", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/ai/chat/stream", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
   const parsedBody = chatStreamSchema.safeParse(req.body);
   if (!parsedBody.success) {
     return res.status(400).json({ error: "Invalid chat request payload.", details: parsedBody.error.flatten() });
@@ -1167,6 +1256,7 @@ app.post("/api/ai/chat/stream", aiRateLimiter, requireAuth, async (req: Authenti
     contents.push({ role: "user", parts: currentParts });
 
     const config: any = {
+      maxOutputTokens: 8192,
       systemInstruction: fullSystemInstruction,
       thinkingConfig: {
         thinkingLevel: deepThinking ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
@@ -1213,7 +1303,7 @@ app.post("/api/ai/chat/stream", aiRateLimiter, requireAuth, async (req: Authenti
   }
 });
 
-app.post("/api/ai/assist", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/ai/assist", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
   try {
     const { prompt, context, systemInstruction, history = [] } = req.body;
     if (!prompt) {
@@ -1248,6 +1338,7 @@ app.post("/api/ai/assist", aiRateLimiter, requireAuth, async (req: Authenticated
       model: GEMINI_MODEL,
       contents,
       config: {
+        maxOutputTokens: 8192,
         systemInstruction: systemContent,
       },
     });
@@ -1270,7 +1361,7 @@ const generateBlockRequestSchema = z.object({
 });
 
 // Real server-side Gemini structured block generator for editor slash-menu AI actions
-app.post("/api/ai/generate-block", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/ai/generate-block", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
   try {
     const parsed = generateBlockRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1315,6 +1406,7 @@ app.post("/api/ai/generate-block", aiRateLimiter, requireAuth, async (req: Authe
         model: GEMINI_MODEL,
         contents: userPrompt,
         config: {
+        maxOutputTokens: 8192,
           systemInstruction:
             "You are an engineering notebook assistant. Output valid JSON matching the requested table schema.",
           responseMimeType: "application/json",
@@ -1362,6 +1454,7 @@ app.post("/api/ai/generate-block", aiRateLimiter, requireAuth, async (req: Authe
         model: GEMINI_MODEL,
         contents: userPrompt,
         config: {
+        maxOutputTokens: 8192,
           systemInstruction:
             "You are an engineering notebook assistant. Output valid JSON with language (one of: python, javascript, typescript, c, cpp, bash, sql) and raw runnable code without markdown code fences.",
           responseMimeType: "application/json",
@@ -1406,6 +1499,7 @@ app.post("/api/ai/generate-block", aiRateLimiter, requireAuth, async (req: Authe
       model: GEMINI_MODEL,
       contents: userPrompt,
       config: {
+        maxOutputTokens: 8192,
         systemInstruction:
           "You are an engineering notebook assistant. Return only the requested block content cleanly without meta-commentary.",
       },
@@ -1445,7 +1539,7 @@ const transcribeRequestSchema = z.object({
 });
 
 // Speech-to-text transcription using dedicated transcription model (gemini-3.5-transcribe)
-app.post("/api/ai/transcribe", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/ai/transcribe", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
   try {
     const parsed = transcribeRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1508,6 +1602,7 @@ app.post("/api/ai/transcribe", aiRateLimiter, requireAuth, async (req: Authentic
           model: GEMINI_MODEL,
           contents: `Document Title: ${documentTitle}\n\nTranscript:\n${transcript}\n\nExtract a concise 1-2 sentence summary and concrete action items.`,
           config: {
+        maxOutputTokens: 8192,
             systemInstruction:
               "You structure voice note transcripts into concise summaries and actionable takeaways. Return valid JSON.",
             responseMimeType: "application/json",
@@ -1551,7 +1646,7 @@ const polishRequestSchema = z.object({
 });
 
 // Inline AI Grammar & Writing Polish Route (gemini-4-hydrogen)
-app.post("/api/ai/polish", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/ai/polish", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
   try {
     const parsed = polishRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1580,6 +1675,7 @@ app.post("/api/ai/polish", aiRateLimiter, requireAuth, async (req: Authenticated
       model: GEMINI_MODEL,
       contents: `${modePrompt[mode]}\n\nOriginal text:\n${text}`,
       config: {
+        maxOutputTokens: 8192,
         systemInstruction:
           "You are an expert technical editor. Return ONLY JSON matching the schema with the revised text and a 1-line summary of changes. Do not wrap output in quotes or Markdown code blocks unless the original text had them.",
         responseMimeType: "application/json",
@@ -1618,7 +1714,7 @@ app.post("/api/ai/polish", aiRateLimiter, requireAuth, async (req: Authenticated
 });
 
 // Imagen 3 AI Image Generation Route
-app.post("/api/ai/generate-image", aiRateLimiter, requireAuth, async (req, res) => {
+app.post("/api/ai/generate-image", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req, res) => {
   try {
     const { prompt, aspectRatio = "16:9" } = req.body;
     if (!prompt) {
@@ -1658,82 +1754,8 @@ app.post("/api/ai/generate-image", aiRateLimiter, requireAuth, async (req, res) 
 });
 
 // Strict SSRF + Raster Image Magic-Byte Verified Proxy for Copied ChatGPT / External Images
-function isBlockedIpAddress(ip: string): boolean {
-  const cleanIp = ip.split("%")[0].trim().toLowerCase();
-  const version = net.isIP(cleanIp);
-  if (!version) return true;
-
-  if (version === 4) {
-    const parts = cleanIp.split(".").map((n) => parseInt(n, 10));
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
-    const [a, b] = parts;
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
-    if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true; // 192.0.0.0/24, TEST-NET-1
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
-    if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking 198.18.0.0/15
-    if (a >= 224) return true; // Multicast & reserved
-    return false;
-  }
-
-  // IPv6 checks (including IPv4-mapped ::ffff:a.b.c.d)
-  if (cleanIp === "::" || cleanIp === "::1") return true;
-  if (cleanIp.startsWith("::ffff:")) {
-    const mappedV4 = cleanIp.slice(7);
-    if (net.isIPv4(mappedV4)) return isBlockedIpAddress(mappedV4);
-    return true;
-  }
-  if (cleanIp.startsWith("fc") || cleanIp.startsWith("fd")) return true; // ULA fc00::/7
-  if (/^fe[89ab]/.test(cleanIp)) return true; // Link-local fe80::/10
-  if (cleanIp.startsWith("ff")) return true; // Multicast
-  return false;
-}
-
 async function validateSafeExternalImageUrl(rawUrl: string): Promise<URL> {
-  if (!rawUrl || rawUrl.length > 2048) {
-    throw new Error("Invalid or oversized URL");
-  }
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error("Unsupported protocol");
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("Credentials in URL are not allowed");
-  }
-
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (
-    !hostname ||
-    hostname === "localhost" ||
-    hostname.endsWith(".localhost") ||
-    hostname.endsWith(".local") ||
-    hostname.endsWith(".internal") ||
-    hostname === "metadata.google.internal"
-  ) {
-    throw new Error("Blocked internal hostname");
-  }
-
-  if (net.isIP(hostname)) {
-    if (isBlockedIpAddress(hostname)) {
-      throw new Error("Blocked non-public IP literal");
-    }
-    return parsed;
-  }
-
-  const resolved = await dns.lookup(hostname, { all: true, verbatim: true });
-  if (!resolved || resolved.length === 0) {
-    throw new Error("DNS resolution failed");
-  }
-  for (const addr of resolved) {
-    if (isBlockedIpAddress(addr.address)) {
-      throw new Error("Blocked private DNS target");
-    }
-  }
-  return parsed;
+  return (await resolvePublicEndpoint(rawUrl, { allowHttp: true })).url;
 }
 
 const SANITIZE_HEADER_BLOCKLIST = new Set([
@@ -1866,7 +1888,7 @@ async function exchangeOAuthClientCredentialsToken(params: {
   formBody.set("client_secret", clientSecret);
   if (scope) formBody.set("scope", scope);
 
-  const tokenRes = await fetch(safeTokenUrl.toString(), {
+  const tokenRes = await fetchPinnedPublicUrl(safeTokenUrl, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
@@ -1915,7 +1937,7 @@ const externalModelsSchema = z.object({
   ...aiAuthFieldsSchema,
 });
 
-app.post("/api/ai/external-models", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/ai/external-models", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
   const parsed = externalModelsSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "Invalid external model discovery parameters." });
@@ -1940,8 +1962,7 @@ app.post("/api/ai/external-models", aiRateLimiter, requireAuth, async (req: Auth
     const hasCredentials = Boolean(
       (authType !== "none" && apiKey) ||
       authType === "oauth2-client-credentials" ||
-      customHeaders?.Authorization ||
-      customHeaders?.authorization
+      Object.keys(customHeaders || {}).length > 0
     );
     if (hasCredentials && safeBase.protocol !== "https:") {
       return res.status(400).json({ error: "HTTPS is required when sending API credentials to a remote endpoint." });
@@ -1964,7 +1985,8 @@ app.post("/api/ai/external-models", aiRateLimiter, requireAuth, async (req: Auth
         : `${baseClean}/models`;
 
     const safeTarget = await validateSafeExternalImageUrl(target);
-    const upstream = await fetch(safeTarget.toString(), {
+    const upstream = await fetchPinnedPublicUrl(safeTarget, {
+      allowHttp: true,
       method: "GET",
       headers: buildSafeProxyHeaders({
         apiKey,
@@ -2015,7 +2037,7 @@ const externalChatSchema = z.object({
   ...aiAuthFieldsSchema,
 });
 
-app.post("/api/ai/external-chat", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/ai/external-chat", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
   const parsed = externalChatSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "Invalid external chat request." });
@@ -2042,8 +2064,7 @@ app.post("/api/ai/external-chat", aiRateLimiter, requireAuth, async (req: Authen
     const hasCredentials = Boolean(
       (authType !== "none" && apiKey) ||
       authType === "oauth2-client-credentials" ||
-      customHeaders?.Authorization ||
-      customHeaders?.authorization
+      Object.keys(customHeaders || {}).length > 0
     );
     if (hasCredentials && safeUrl.protocol !== "https:") {
       return res.status(400).json({ error: "HTTPS is required when forwarding API credentials to remote endpoints." });
@@ -2059,7 +2080,8 @@ app.post("/api/ai/external-chat", aiRateLimiter, requireAuth, async (req: Authen
       });
     }
 
-    const upstream = await fetch(safeUrl.toString(), {
+    const upstream = await fetchPinnedPublicUrl(safeUrl, {
+      allowHttp: true,
       method: "POST",
       headers: buildSafeProxyHeaders({
         apiKey,
@@ -2089,12 +2111,14 @@ app.post("/api/ai/external-chat", aiRateLimiter, requireAuth, async (req: Authen
       upstream.body &&
       (contentType.includes("text/event-stream") || contentType.includes("application/x-ndjson"))
     ) {
-      res.setHeader("Content-Type", contentType);
+      res.setHeader("Content-Type", contentType.includes("text/event-stream") ? "text/event-stream; charset=utf-8" : "application/x-ndjson; charset=utf-8");
       res.setHeader("Cache-Control", "no-cache, no-transform");
       res.setHeader("Connection", "keep-alive");
       res.flushHeaders?.();
 
       const reader = upstream.body.getReader();
+      const onClose = () => { void reader.cancel().catch(() => {}); };
+      res.once("close", onClose);
       try {
         while (true) {
           const { done, value } = await reader.read();
@@ -2102,16 +2126,22 @@ app.post("/api/ai/external-chat", aiRateLimiter, requireAuth, async (req: Authen
           if (value) res.write(Buffer.from(value));
         }
       } finally {
+        res.off("close", onClose);
+        await reader.cancel().catch(() => {});
         reader.releaseLock();
       }
       return res.end();
     }
 
     const bodyText = await upstream.text();
-    res.setHeader("Content-Type", contentType);
+    const safeType = /^application\/(?:json|[^;]+\+json)(?:;|$)/i.test(contentType) ? "application/json" : "text/plain";
+    res.setHeader("Content-Type", safeType + "; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "no-store");
     return res.status(upstream.status).send(bodyText);
   } catch (err: any) {
-    return res.status(502).json({ error: err?.message || "External model proxy request failed." });
+    if (res.headersSent) { res.end(); return; }
+    return res.status(502).json({ error: "External model proxy request failed." });
   }
 });
 
@@ -2131,7 +2161,10 @@ function resolveSafeLoopbackOllamaBase(rawUrl?: string): string | null {
   }
 }
 
-app.get("/api/ai/ollama/local-models", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.get("/api/ai/ollama/local-models", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.status(503).json({ ok: false, error: "Connect your local Ollama runtime from the desktop or Local Bridge." });
+  }
   const overrideParam = typeof req.query.baseUrl === "string" ? req.query.baseUrl : undefined;
   const candidateBases: string[] = [];
   if (overrideParam) {
@@ -2253,7 +2286,10 @@ const ollamaWarmupSchema = z.object({
   baseUrl: z.string().max(200).optional(),
 });
 
-app.post("/api/ai/ollama/warmup", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/ai/ollama/warmup", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.status(503).json({ ok: false, error: "Connect your local Ollama runtime from the desktop or Local Bridge." });
+  }
   const parsed = ollamaWarmupSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ ok: false, error: "Invalid Ollama model name." });
@@ -2359,7 +2395,8 @@ app.get("/api/media/image-proxy", publicReadRateLimiter, async (req, res) => {
     let response: globalThis.Response | null = null;
 
     for (let redirectCount = 0; redirectCount < 4; redirectCount++) {
-      response = await fetch(currentUrl.toString(), {
+      response = await fetchPinnedPublicUrl(currentUrl, {
+        allowHttp: true,
         method: "GET",
         redirect: "manual",
         signal: AbortSignal.timeout(10_000),
@@ -2376,6 +2413,7 @@ app.get("/api/media/image-proxy", publicReadRateLimiter, async (req, res) => {
 
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
+        await response.body?.cancel().catch(() => {});
         if (!location) break;
         const nextResolved = new URL(location, currentUrl);
         currentUrl = await validateSafeExternalImageUrl(nextResolved.toString());
@@ -2391,6 +2429,7 @@ app.get("/api/media/image-proxy", publicReadRateLimiter, async (req, res) => {
     const contentLengthHeader = Number(response.headers.get("content-length") || "0");
     const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
     if (contentLengthHeader > MAX_IMAGE_BYTES) {
+      await response.body?.cancel().catch(() => {});
       return res.status(413).json({ error: "Image exceeds 10MB limit" });
     }
 
@@ -2952,7 +2991,16 @@ function compileCOrCppProcess(params: {
   });
 }
 
-async function executeCodeSnippet(params: {
+let activeCodeJobs = 0;
+
+async function executeCodeSnippet(params: Parameters<typeof executeCodeSnippetInternal>[0]) {
+  if (activeCodeJobs >= 4) return runnerFailure("Code runner is busy. Try again shortly.");
+  activeCodeJobs++;
+  try { return await executeCodeSnippetInternal(params); }
+  finally { activeCodeJobs--; }
+}
+
+async function executeCodeSnippetInternal(params: {
   code: string;
   language: string;
   stdin?: string;
@@ -2962,7 +3010,7 @@ async function executeCodeSnippet(params: {
 }) {
   const { code, language = "python", stdin = "", timeout = 10000, compilerFlags, fileName } = params;
   const startTime = Date.now();
-  const langNormalized = (language || "").toLowerCase().trim();
+  const langNormalized = typeof language === "string" ? language.toLowerCase().trim() : "";
   const rawTimeout = Number(timeout) || 10000;
   // Allow configurable timeout between 1s and 30s (default 10s)
   const executionTimeout = Math.min(Math.max(rawTimeout, 1000), 30000);
@@ -2975,76 +3023,32 @@ async function executeCodeSnippet(params: {
   let memoryReport: ReturnType<typeof parseMemoryLog> | undefined;
   let commandLine = "";
 
-  // 0. Optional External Remote Sandbox Microservice Delegation (zero-secret isolated worker)
-  const remoteSandboxUrl = (process.env.CODE_RUNNER_SANDBOX_URL || "").trim().replace(/\/+$/, "");
-  const isNativeRunnable =
-    langNormalized === "c" ||
-    langNormalized === "cpp" ||
-    langNormalized === "c++" ||
-    langNormalized === "python" ||
-    langNormalized === "py" ||
-    langNormalized === "javascript" ||
-    langNormalized === "js";
-
-  if (remoteSandboxUrl && isNativeRunnable) {
+  // Production never executes user code inside the application server.
+  if (!nativeLanguage(langNormalized)) {
+    return runnerFailure("Unsupported language. No real runtime is configured for this language.");
+  }
+  const worker = getRunnerWorker();
+  if (!worker && (process.env.NODE_ENV === "production" || process.env.CODE_RUNNER_SANDBOX_URL?.trim())) {
+    return runnerFailure("Code execution unavailable: configure a dedicated authenticated sandbox worker.");
+  }
+  if (worker) {
     try {
-      const parsedWorker = new URL(remoteSandboxUrl);
-      if (parsedWorker.protocol === "https:" || parsedWorker.protocol === "http:") {
-        const controller = new AbortController();
-        const remoteTimer = setTimeout(() => controller.abort(), executionTimeout + 5000);
-        try {
-          const headers: Record<string, string> = { "Content-Type": "application/json" };
-          const sandboxToken = (process.env.CODE_RUNNER_SANDBOX_TOKEN || "").trim();
-          if (sandboxToken) headers.Authorization = `Bearer ${sandboxToken}`;
-          const workerRes = await fetch(`${remoteSandboxUrl}/execute`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-              code,
-              language: langNormalized,
-              stdin: stdinInput,
-              timeout: executionTimeout,
-              compilerFlags,
-              fileName,
-            }),
-            signal: controller.signal,
-          });
-          if (workerRes.ok) {
-            const payload = await workerRes.json() as any;
-            return {
-              stdout: String(payload?.stdout || ""),
-              stderr: String(payload?.stderr || ""),
-              exitCode: typeof payload?.exitCode === "number" ? payload.exitCode : 0,
-              executionTime:
-                typeof payload?.executionTime === "string"
-                  ? payload.executionTime
-                  : `${((Date.now() - startTime) / 1000).toFixed(2)}s`,
-              diagnostics: Array.isArray(payload?.diagnostics) ? payload.diagnostics : [],
-              memoryReport: payload?.memoryReport,
-              commandLine: String(payload?.commandLine || `${langNormalized} sandbox-worker`),
-            };
-          }
-          return {
-            stdout: "",
-            stderr: `Remote sandbox worker returned HTTP ${workerRes.status}.`,
-            exitCode: 1,
-            executionTime: `${((Date.now() - startTime) / 1000).toFixed(2)}s`,
-            diagnostics: [],
-            commandLine: `${langNormalized} sandbox-worker`,
-          };
-        } finally {
-          clearTimeout(remoteTimer);
-        }
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (worker.token) headers.Authorization = `Bearer ${worker.token}`;
+      const workerRes = await fetch(`${worker.url}/execute`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ code, language: langNormalized, stdin: stdinInput, timeout: executionTimeout, compilerFlags, fileName }),
+        redirect: "error",
+        signal: AbortSignal.timeout(executionTimeout + 5000),
+      });
+      if (!workerRes.ok) {
+        await workerRes.body?.cancel().catch(() => {});
+        return runnerFailure(`Remote sandbox worker returned HTTP ${workerRes.status}.`);
       }
-    } catch (workerErr: any) {
-      return {
-        stdout: "",
-        stderr: `Remote sandbox worker unreachable: ${workerErr?.message || "timeout"}`,
-        exitCode: 1,
-        executionTime: `${((Date.now() - startTime) / 1000).toFixed(2)}s`,
-        diagnostics: [],
-        commandLine: `${langNormalized} sandbox-worker`,
-      };
+      return normalizeWorkerResult(await readBoundedJson(workerRes), Date.now() - startTime, langNormalized);
+    } catch {
+      return runnerFailure("Remote sandbox worker unavailable or returned an invalid response.");
     }
   }
 
@@ -3084,41 +3088,9 @@ async function executeCodeSnippet(params: {
       diagnostics = parseGccDiagnostics(rawCompileStderr, safeName);
 
       if (compileRes.exitCode !== 0) {
-        if (rawCompileStderr.includes("ENOENT") || rawCompileStderr.includes("not found")) {
-          const apiKey = process.env.GEMINI_API_KEY;
-          if (apiKey) {
-            try {
-              const ai = getAiClient();
-              const simRes = await ai.models.generateContent({
-                model: GEMINI_MODEL,
-                contents: `Simulate the execution of the following C/C++ program precisely as a standard GCC 12 Linux x86_64 environment would. Return valid JSON only with keys: "stdout" (string, the exact printed output), "stderr" (string, any errors or warnings), "exitCode" (number, 0 for success).
-Code:
-\`\`\`${isCpp ? "cpp" : "c"}
-${code}
-\`\`\`
-${stdinInput ? `Stdin:\n${stdinInput}` : ""}`,
-                config: { responseMimeType: "application/json" },
-              });
-              const parsed = JSON.parse(simRes.text || "{}");
-              stdout = parsed.stdout || "";
-              stderr = parsed.stderr || "";
-              exitCode = typeof parsed.exitCode === "number" ? parsed.exitCode : 0;
-              executed = true;
-            } catch {
-              stderr = rawCompileStderr;
-              exitCode = 1;
-              executed = true;
-            }
-          } else {
-            stderr = rawCompileStderr;
-            exitCode = 1;
-            executed = true;
-          }
-        } else {
-          stderr = rawCompileStderr || "Compilation failed";
-          exitCode = compileRes.exitCode || 1;
-          executed = true;
-        }
+        stderr = rawCompileStderr || "Compilation failed";
+        exitCode = compileRes.exitCode || 1;
+        executed = true;
       } else if (rawCompileStderr) {
         compilerWarnings = rawCompileStderr;
       }
@@ -3236,55 +3208,8 @@ ${stdinInput ? `Stdin:\n${stdinInput}` : ""}`,
     }
   }
 
-  // 4. Gemini AI Assisted Execution Simulator (for CUDA, Rust, Go, Verilog, etc.)
   if (!executed) {
-    commandLine = `${langNormalized || "code"} run`;
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey) {
-      const ai = getAiClient();
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: `You are an execution engine & terminal runtime environment for code in Jupyter / Colab notebooks (supporting Python 3.10, C, C++, Rust, CUDA, JavaScript, Go, Verilog).
-
-Language: ${language}
-Code:
-\`\`\`${language}
-${code}
-\`\`\`
-
-Task:
-Execute this code block mentally as a true compiler and runtime.
-If there are print statements, math calculations, loops, data structures, compute the exact or expected standard output (stdout).
-If there are syntax errors or fatal runtime exceptions, produce the exact traceback/stderr and exitCode = 1.
-Otherwise, return clean stdout with exitCode = 0.
-
-Return JSON format with keys:
-"stdout": string
-"stderr": string
-"exitCode": number (0 for success, 1 for error)
-`,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              stdout: { type: Type.STRING },
-              stderr: { type: Type.STRING },
-              exitCode: { type: Type.INTEGER },
-            },
-            required: ["stdout", "stderr", "exitCode"],
-          },
-        },
-      });
-
-      const parsed = JSON.parse(response.text || "{}");
-      stdout = parsed.stdout || "";
-      stderr = parsed.stderr || "";
-      exitCode = parsed.exitCode ?? 0;
-    } else {
-      stdout = `Code execution for ${language} completed with status 0.`;
-      exitCode = 0;
-    }
+    return runnerFailure("Execution failed before a real runtime could finish.", commandLine);
   }
 
   const duration = ((Date.now() - startTime) / 1000).toFixed(2);
@@ -3300,7 +3225,7 @@ Return JSON format with keys:
     timeoutLimit: `${(executionTimeout / 1000).toFixed(1)}s`,
     hasInputCalls,
     ranWithEmptyStdin,
-    environment: "Linux x86_64 GLIBC 2.36 (GCC 12.2 Native Sandbox)",
+    environment: `${process.platform} ${process.arch} (local development runtime)`,
     commandLine,
     diagnostics,
     memoryReport,
@@ -3325,7 +3250,7 @@ interface InteractiveExecSession {
 
 const interactiveExecSessions = new Map<string, InteractiveExecSession>();
 
-app.post("/api/code/interactive/start", execRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/code/interactive/start", execRateLimiter, requireAuth, accountExecRateLimiter, execDailyLimiter, admitExecution, async (req: AuthenticatedRequest, res) => {
   const {
     code,
     language = "c",
@@ -3346,6 +3271,23 @@ app.post("/api/code/interactive/start", execRateLimiter, requireAuth, async (req
     return res.status(413).json({ error: "Source code exceeds maximum allowed payload size (200 KB)." });
   }
 
+  if (typeof language !== "string" || typeof initialStdin !== "string" || initialStdin.length > 200_000) {
+    return res.status(400).json({ error: "Invalid language or stdin." });
+  }
+  if (process.env.NODE_ENV === "production") {
+    if (!getRunnerWorker()) return res.status(503).json({ error: "Dedicated sandbox worker not configured." });
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("X-Execution-Mode", "batch");
+    res.flushHeaders?.();
+    const result = await executeCodeSnippet({ code, language, stdin: initialStdin, timeout, compilerFlags, fileName });
+    if (res.destroyed) return;
+    if (result.stdout) res.write(`data: ${JSON.stringify({ type: "stdout", data: result.stdout })}\n\n`);
+    if (result.stderr) res.write(`data: ${JSON.stringify({ type: "stderr", data: result.stderr })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: "exit", exitCode: result.exitCode, executionTime: result.executionTime, diagnostics: result.diagnostics, memoryReport: result.memoryReport })}\n\n`);
+    return res.end();
+  }
+
   const userId = req.authUser?.id || "dev_local";
   let userActiveSessions = 0;
   for (const s of interactiveExecSessions.values()) {
@@ -3362,7 +3304,7 @@ app.post("/api/code/interactive/start", execRateLimiter, requireAuth, async (req
   const isPython = langNormalized === "python" || langNormalized === "py";
   const isJs = langNormalized === "javascript" || langNormalized === "js";
 
-  // Fallback to non-streaming engine for AI-simulated languages (Rust/Go/CUDA/Verilog)
+  // Unsupported languages receive an explicit error through the existing SSE protocol.
   if (!isC && !isCpp && !isPython && !isJs) {
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -3693,7 +3635,7 @@ app.post("/api/code/interactive/start", execRateLimiter, requireAuth, async (req
   }
 });
 
-app.post("/api/code/interactive/input", execRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/code/interactive/input", execRateLimiter, requireAuth, accountExecRateLimiter, execDailyLimiter, admitExecution, async (req: AuthenticatedRequest, res) => {
   const { sessionId, input, eof } = req.body || {};
   if (!sessionId || typeof sessionId !== "string") {
     return res.status(400).json({ error: "sessionId is required" });
@@ -3725,7 +3667,7 @@ app.post("/api/code/interactive/input", execRateLimiter, requireAuth, async (req
   }
 });
 
-app.post("/api/code/interactive/kill", execRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/code/interactive/kill", execRateLimiter, requireAuth, accountExecRateLimiter, execDailyLimiter, admitExecution, async (req: AuthenticatedRequest, res) => {
   const { sessionId, signal = "SIGINT" } = req.body || {};
   if (!sessionId || typeof sessionId !== "string") {
     return res.status(400).json({ error: "sessionId is required" });
@@ -3753,8 +3695,11 @@ app.post("/api/code/interactive/kill", execRateLimiter, requireAuth, async (req:
 });
 
 // Backend Code Execution Server (Sandboxed child-process C, C++, Python, JavaScript, and AI-assisted environments)
-app.post("/api/code/execute", execRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/code/execute", execRateLimiter, requireAuth, accountExecRateLimiter, execDailyLimiter, admitExecution, async (req: AuthenticatedRequest, res) => {
   try {
+    if (process.env.NODE_ENV === "production" && !getRunnerWorker()) {
+      return res.status(503).json(runnerFailure("Code execution unavailable: dedicated sandbox worker is not configured."));
+    }
     if (!loadAdminState().featureFlags.codeRunner) {
       return res.status(503).json({
         stdout: "",
@@ -3785,7 +3730,10 @@ app.post("/api/code/execute", execRateLimiter, requireAuth, async (req: Authenti
       });
     }
 
-    const langNormalized = (language || "").toLowerCase().trim();
+    if (typeof language !== "string" || typeof stdin !== "string" || stdin.length > 200_000) {
+      return res.status(400).json(runnerFailure("Invalid language or stdin."));
+    }
+    const langNormalized = language.toLowerCase().trim();
     logServerUsageEvent(req, "code_execute", langNormalized);
     const result = await executeCodeSnippet({ code, language, stdin, timeout, compilerFlags, fileName });
     return res.json(result);
@@ -3802,8 +3750,11 @@ app.post("/api/code/execute", execRateLimiter, requireAuth, async (req: Authenti
 });
 
 // Rate-limited sandboxed execution endpoint for Living Workspace showcase blocks (Python / JavaScript only)
-app.post("/api/showcase/execute", publicExecRateLimiter, async (req, res) => {
+app.post("/api/showcase/execute", publicExecRateLimiter, admitExecution, async (req, res) => {
   try {
+    if (process.env.NODE_ENV === "production" && !getRunnerWorker()) {
+      return res.status(503).json(runnerFailure("Code execution unavailable: dedicated sandbox worker is not configured."));
+    }
     if (!loadAdminState().featureFlags.codeRunner) {
       return res.status(503).json({
         stdout: "",
@@ -4204,6 +4155,10 @@ async function runSystemDiagnostics(): Promise<DiagnosticReportResponse> {
   const privStart = Date.now();
   try {
     hardenServerSecretPermissions(process.cwd());
+if (process.env.JOTTINGS_STATE_DIR) {
+  fs.mkdirSync(process.env.JOTTINGS_STATE_DIR, { recursive: true, mode: 0o700 });
+  hardenServerSecretPermissions(process.env.JOTTINGS_STATE_DIR);
+}
     const adminStorePath = path.join(process.cwd(), ".jottinglabs-admin", "store.json");
     const targetSecretFile = fs.existsSync(adminStorePath)
       ? adminStorePath
@@ -4408,6 +4363,10 @@ app.post("/api/system/diagnostic-fix", requireAuth, async (req: AuthenticatedReq
     } catch {}
 
     const { lockedPaths } = hardenServerSecretPermissions(process.cwd());
+if (process.env.JOTTINGS_STATE_DIR) {
+  fs.mkdirSync(process.env.JOTTINGS_STATE_DIR, { recursive: true, mode: 0o700 });
+  hardenServerSecretPermissions(process.env.JOTTINGS_STATE_DIR);
+}
     if (lockedPaths.length > 0) {
       fixesApplied.push(`Locked owner-only permissions (0700/0600) on ${lockedPaths.length} sensitive runtime path(s).`);
     }
@@ -4444,7 +4403,9 @@ app.get("/api/system/runner-status", requireAuth, async (req: AuthenticatedReque
     } catch {}
 
     res.json({
-      status: gccPath ? "ready" : "unconfigured",
+      status: process.env.NODE_ENV === "production" ? (getRunnerWorker() ? "worker_configured" : "unconfigured") : (gccPath ? "ready" : "unconfigured"),
+      hostedWorkerConfigured: Boolean(getRunnerWorker()),
+      hostedWorkerVerified: false,
       gccInstalled: Boolean(gccPath),
       gccPath,
       gccVersion,
@@ -4474,7 +4435,7 @@ async function ensureCompilerEnvironment() {
 }
 
 // Transactional Email Notification Endpoint (Resend Integration Ready)
-app.post("/api/notifications/send", aiRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/notifications/send", aiRateLimiter, requireAuth, accountAiRateLimiter, aiDailyLimiter, admitAI, async (req: AuthenticatedRequest, res) => {
   try {
     const resendKey = process.env.RESEND_API_KEY;
     const fromEmail = process.env.NOTIFICATION_FROM_EMAIL || "JottingLabs <notifications@yourdomain.com>";
@@ -4584,7 +4545,7 @@ app.get("/api/profile", requireAuth, async (req: AuthenticatedRequest, res) => {
     const effectiveProfile = data
       ? {
           ...data,
-          plan_tier: isProGranted && (!data.plan_tier || data.plan_tier === "free") ? "pro" : data.plan_tier,
+          plan_tier: data.plan_tier,
           monthly_item_limit: isProGranted ? null : data.monthly_item_limit,
         }
       : data;
@@ -4634,12 +4595,43 @@ function isProGrantedAccount(email?: string | null): boolean {
   return getProGrantedAllowlist().has(email.trim().toLowerCase());
 }
 
-app.get("/api/auth/capabilities", optionalAuth, (req: AuthenticatedRequest, res) => {
+type CloudPlan = "free" | "pro" | "team" | "developer";
+const paidPlanReads = new Map<string, Promise<CloudPlan>>();
+async function readCloudPlan(userId: string, token?: string): Promise<CloudPlan> {
+  if (!/^[0-9a-f-]{36}$/i.test(userId)) return "free";
+  const key = userId + (SUPABASE_SECRET_KEY ? "" : ":" + crypto.createHash("sha256").update(token || "").digest("hex"));
+  const existing = paidPlanReads.get(key);
+  if (existing) return existing;
+  const task = (async (): Promise<CloudPlan> => {
+    const sb = getSupabaseServerClient(token);
+    if (!sb) return "free";
+    const { data, error } = await sb.from("profiles").select("plan_tier").eq("id", userId).maybeSingle();
+    if (error) throw new Error("Cloud entitlement unavailable");
+    const plan = data?.plan_tier;
+    return plan === "pro" || plan === "team" || plan === "developer" ? plan : "free";
+  })();
+  paidPlanReads.set(key, task);
+  try { return await task; } finally { paidPlanReads.delete(key); }
+}
+async function getRequestCloudPlan(req: AuthenticatedRequest): Promise<CloudPlan> {
+  if (req.cloudPlan !== undefined) return req.cloudPlan;
+  return req.cloudPlan = await readCloudPlan(req.authUser?.id || "", req.authToken);
+}
+async function requireCloudStorage(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    if (await getRequestCloudPlan(req) === "free") return res.status(403).json({ error: "Free accounts use device storage only. Cloud storage requires a paid entitlement.", code: "CLOUD_PLAN_REQUIRED" });
+    return next();
+  } catch { return res.status(503).json({ error: "Cloud entitlement temporarily unavailable." }); }
+}
+
+app.get("/api/auth/capabilities", optionalAuth, async (req: AuthenticatedRequest, res) => {
   res.setHeader("Cache-Control", "no-store");
   const email = req.authUser?.email ? String(req.authUser.email).trim().toLowerCase() : null;
   if (!req.authUser?.id || !email) {
     return res.json({
       authenticated: false,
+      userId: null,
+      cloudPlan: "free",
       email: null,
       isDeveloper: false,
       isAdmin: false,
@@ -4647,8 +4639,24 @@ app.get("/api/auth/capabilities", optionalAuth, (req: AuthenticatedRequest, res)
     });
   }
   const isDev = isDeveloperAccount(email);
+  let cloudPlan: CloudPlan = "free";
+  try {
+    cloudPlan = await getRequestCloudPlan(req);
+    // Explicit server operator grants preserve existing developer/Pro access and
+    // are mirrored into the trusted profile for direct RLS enforcement.
+    if (SUPABASE_SECRET_KEY && (isDev || isProGrantedAccount(email)) && cloudPlan === "free") {
+      const sb = getSupabaseServerClient();
+      const grant = isDev ? "developer" : "pro";
+      const { data, error } = await sb!.from("profiles").upsert({
+        id: req.authUser.id, email, plan_tier: grant, monthly_item_limit: 100000,
+      }, { onConflict: "id" }).select("plan_tier").single();
+      if (!error && data?.plan_tier === grant) cloudPlan = grant;
+    }
+  } catch { /* fail closed */ }
   return res.json({
     authenticated: true,
+    userId: req.authUser.id,
+    cloudPlan,
     email,
     isDeveloper: isDev,
     isAdmin: isDev,
@@ -4678,6 +4686,11 @@ app.patch("/api/profile", requireAuth, async (req: AuthenticatedRequest, res) =>
       } else if (plan_tier === "team" && isDev) {
         validPlan = "team";
       } else if (plan_tier === "free") {
+        if (process.env.RAZORPAY_KEY_ID) {
+          const billing = await sb.from('billing_subscriptions').select('status').eq('user_id',req.authUser.id).maybeSingle();
+          if (billing.error) return res.sendStatus(503);
+          if (billing.data && !['cancelled','expired','completed'].includes(billing.data.status)) return res.status(409).json({error:'Cancel your subscription before switching to Free.'});
+        }
         validPlan = isProGranted ? "pro" : "free";
       } else {
         return res.status(403).json({
@@ -4716,15 +4729,6 @@ app.patch("/api/profile", requireAuth, async (req: AuthenticatedRequest, res) =>
       payload.monthly_item_limit = validPlan === "free" && !isDev && !isProGranted ? 5 : 100000;
     }
     let { data, error } = await sb.from("profiles").upsert(payload, { onConflict: "id" }).select().single();
-    if (error && error.code === "23514" && validPlan === "team") {
-      const retry = await sb
-        .from("profiles")
-        .upsert({ ...payload, plan_tier: "pro" }, { onConflict: "id" })
-        .select()
-        .single();
-      data = retry.data ? { ...retry.data, plan_tier: "team" } : retry.data;
-      error = retry.error;
-    }
     if (error) return res.status(400).json({ error: error.message });
     return res.json({ profile: data, isDeveloper: isDev });
   } catch (err: any) {
@@ -4732,7 +4736,7 @@ app.patch("/api/profile", requireAuth, async (req: AuthenticatedRequest, res) =>
   }
 });
 
-const credentialRateLimiter = rateLimit({
+const credentialRateLimiter = distributedRateLimit("server:credentialRateLimiter", {
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
@@ -5313,33 +5317,22 @@ async function verifyWorkspaceAccess(
     .eq("id", workspaceId)
     .maybeSingle();
 
-  if (ws) {
-    const isOwner = ws.user_id === userId || ws.auth_user_id === userId;
-    if (isOwner) return true;
-    if (requireOwner) return false;
-  }
+  if (!ws) return false;
+  const ownerId = canonicalWorkspaceOwner(ws);
+  if (ownerId === userId) return true;
+  if (requireOwner) return false;
 
-  const cleanEmail = (userEmail || "").trim().toLowerCase();
-  const { data: members } = await sb
+  const { data: members, error } = await sb
     .from("workspace_members")
-    .select("owner_id, user_id, invited_email, role")
-    .eq("workspace_id", workspaceId);
+    .select("owner_id, user_id, invited_email, role, status")
+    .eq("workspace_id", workspaceId)
+    .eq("status", "active");
 
-  if (!members || members.length === 0) {
-    return false;
-  }
-
-  return members.some((m: any) => {
-    if (m.owner_id === userId) return true;
-    if (requireOwner) return m.user_id === userId && (m.role === "owner" || m.role === "admin");
-    return (
-      m.user_id === userId ||
-      (cleanEmail && String(m.invited_email || "").trim().toLowerCase() === cleanEmail)
-    );
-  });
+  if (error || !members) return false;
+  return members.some((m: any) => memberCanReadWorkspace(m, ownerId, userId, userEmail));
 }
 
-app.get("/api/workspaces/:workspaceId/members", requireAuth, async (req: AuthenticatedRequest, res) => {
+app.get("/api/workspaces/:workspaceId/members", requireAuth, requireCloudStorage, async (req: AuthenticatedRequest, res) => {
   try {
     const sb = getSupabaseServerClient(req.authToken);
     if (!sb || !req.authUser?.id) return res.json({ members: [] });
@@ -5360,7 +5353,7 @@ app.get("/api/workspaces/:workspaceId/members", requireAuth, async (req: Authent
   }
 });
 
-app.post("/api/workspaces/:workspaceId/members", requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/workspaces/:workspaceId/members", requireAuth, requireCloudStorage, async (req: AuthenticatedRequest, res) => {
   try {
     const sb = getSupabaseServerClient(req.authToken);
     if (!sb || !req.authUser?.id) {
@@ -5394,7 +5387,7 @@ app.post("/api/workspaces/:workspaceId/members", requireAuth, async (req: Authen
   }
 });
 
-app.patch("/api/workspaces/:workspaceId/members/:memberId", requireAuth, async (req: AuthenticatedRequest, res) => {
+app.patch("/api/workspaces/:workspaceId/members/:memberId", requireAuth, requireCloudStorage, async (req: AuthenticatedRequest, res) => {
   try {
     const sb = getSupabaseServerClient(req.authToken);
     if (!sb || !req.authUser?.id) {
@@ -5422,7 +5415,7 @@ app.patch("/api/workspaces/:workspaceId/members/:memberId", requireAuth, async (
   }
 });
 
-app.delete("/api/workspaces/:workspaceId/members/:memberId", requireAuth, async (req: AuthenticatedRequest, res) => {
+app.delete("/api/workspaces/:workspaceId/members/:memberId", requireAuth, requireCloudStorage, async (req: AuthenticatedRequest, res) => {
   try {
     const sb = getSupabaseServerClient(req.authToken);
     if (!sb || !req.authUser?.id) {
@@ -5448,123 +5441,35 @@ app.delete("/api/workspaces/:workspaceId/members/:memberId", requireAuth, async 
 
 function getStorageLimitBytesForPlan(planTier: string, userEmail?: string | null): number {
   // Exclusive Max Space ONLY for the Developer account (full 500 MB Supabase ceiling / 40% dedicated reserve)
-  if (isDeveloperAccount(userEmail)) {
+  if (planTier === "developer") {
     return SUPABASE_TOTAL_QUOTA_BYTES; // 500 MB Max Space
   }
   // All other users are strictly bounded within the 60% shared user pool (300 MB collective budget)
   if (planTier === "team") return 30 * 1024 * 1024; // 30 MB per Team user
-  if (planTier === "pro" || isProGrantedAccount(userEmail)) return 15 * 1024 * 1024; // 15 MB per Pro user
-  return 5 * 1024 * 1024; // 5 MB per Free user
+  if (planTier === "pro") return 15 * 1024 * 1024; // 15 MB per Pro user
+  return 0; // Free has no cloud storage
 }
 
-async function buildUsageSummary(sb: SupabaseClient | null, userId: string, userEmail?: string | null) {
-  const isDeveloper = isDeveloperAccount(userEmail);
-  const isProGranted = isProGrantedAccount(userEmail);
-  if (!sb || !userId) {
-    const fallbackPlan = isProGranted ? "pro" : "free";
-    const defaultLimit = getStorageLimitBytesForPlan(fallbackPlan, userEmail);
-    return {
-      planTier: fallbackPlan,
-      isDeveloper,
-      userPoolSharePct: isDeveloper ? 100 : USER_POOL_SHARE_PCT,
-      monthlyLimit: isDeveloper || isProGranted ? null : 5,
-      documentsCount: 0,
-      workspacesCount: 0,
-      aiRunsThisMonth: 0,
-      codeRunsThisMonth: 0,
-      teamMembersCount: 0,
-      storageUsedBytes: 0,
-      storageLimitBytes: defaultLimit,
-      storageUsedPct: 0,
-      events: [],
-    };
-  }
-  const monthStart = new Date();
-  monthStart.setDate(1);
-  monthStart.setHours(0, 0, 0, 0);
-
-  const [profRes, docsRes, wsRes, membersRes, filesRes, versionsRes, eventsRes] = await Promise.all([
-    sb.from("profiles").select("plan_tier, monthly_item_limit, email").eq("id", userId).maybeSingle(),
-    sb.from("jottings").select("id, title, blocks, attachments, flashcards", { count: "exact" }).or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-    sb.from("workspaces").select("id, name, description", { count: "exact" }).or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-    sb.from("workspace_members").select("id", { count: "exact", head: true }).eq("owner_id", userId),
-    sb.from("workspace_files").select("size_bytes, content").or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-    sb.from("document_versions").select("snapshot").or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-    sb
-      .from("usage_events")
-      .select("id, action_type, workspace_id, resource_id, created_at")
-      .eq("user_id", userId)
-      .gte("created_at", monthStart.toISOString())
-      .order("created_at", { ascending: false })
-      .limit(100),
-  ]);
-
-  const effectiveEmail = userEmail || (profRes.data as any)?.email || "";
-  const effectiveIsDev = isDeveloperAccount(effectiveEmail);
-  const effectiveIsProGranted = isProGrantedAccount(effectiveEmail);
-  const rawPlanTier = (profRes.data?.plan_tier as string) || (effectiveIsProGranted ? "pro" : "free");
-  let planTier = rawPlanTier === "developer" && !effectiveIsDev ? (effectiveIsProGranted ? "pro" : "free") : rawPlanTier;
-  if (planTier === "free" && effectiveIsProGranted) {
-    planTier = "pro";
-  }
-  const monthlyLimit =
-    effectiveIsDev || effectiveIsProGranted
-      ? null
-      : planTier === "free"
-      ? profRes.data?.monthly_item_limit || 5
-      : null;
-  const storageLimitBytes = getStorageLimitBytesForPlan(planTier, effectiveEmail);
-
-  let storageUsedBytes = 0;
-  if (Array.isArray(docsRes.data)) {
-    for (const row of docsRes.data) {
-      storageUsedBytes += Buffer.byteLength(JSON.stringify(row || {}), "utf8");
-    }
-  }
-  if (Array.isArray(wsRes.data)) {
-    for (const row of wsRes.data) {
-      storageUsedBytes += Buffer.byteLength(JSON.stringify(row || {}), "utf8");
-    }
-  }
-  if (Array.isArray(filesRes.data)) {
-    for (const f of filesRes.data) {
-      const explicitBytes = Number((f as any)?.size_bytes) || 0;
-      const contentBytes = typeof (f as any)?.content === "string" ? Buffer.byteLength((f as any).content, "utf8") : 0;
-      storageUsedBytes += Math.max(explicitBytes, contentBytes);
-    }
-  }
-  if (Array.isArray(versionsRes.data)) {
-    for (const v of versionsRes.data) {
-      storageUsedBytes += Buffer.byteLength(JSON.stringify((v as any)?.snapshot || {}), "utf8");
-    }
-  }
-
-  const storageUsedPct = Math.min(100, Math.round((storageUsedBytes / Math.max(1, storageLimitBytes)) * 100));
-  const events = Array.isArray(eventsRes.data) ? eventsRes.data : [];
-  const aiRunsThisMonth = events.filter((e: any) => e.action_type === "ai_assist").length;
-  const codeRunsThisMonth = events.filter((e: any) => e.action_type === "code_execute").length;
-
-  return {
-    planTier,
-    isDeveloper: effectiveIsDev,
-    userPoolSharePct: effectiveIsDev ? 100 : USER_POOL_SHARE_PCT,
-    monthlyLimit,
-    documentsCount: docsRes.count ?? (Array.isArray(docsRes.data) ? docsRes.data.length : 0),
-    workspacesCount: wsRes.count ?? (Array.isArray(wsRes.data) ? wsRes.data.length : 0),
-    aiRunsThisMonth,
-    codeRunsThisMonth,
-    teamMembersCount: membersRes.count ?? 0,
-    storageUsedBytes,
-    storageLimitBytes,
-    storageUsedPct,
-    events,
-  };
+async function buildUsageSummary(sb: SupabaseClient | null, userId: string, userEmail?: string | null, token?: string) {
+  const planTier = await readCloudPlan(userId, token);
+  const isDeveloper = planTier === "developer";
+  const storageLimitBytes = planTier === "free" ? 0 : getStorageLimitBytesForPlan(planTier, userEmail);
+  const zero = { documentsCount: 0, workspacesCount: 0, aiRunsThisMonth: 0, codeRunsThisMonth: 0, teamMembersCount: 0, storageUsedBytes: 0 };
+  const base = { planTier, isDeveloper, userPoolSharePct: isDeveloper ? 100 : USER_POOL_SHARE_PCT, monthlyLimit: null, storageLimitBytes, events: [] as any[] };
+  if (planTier === "free") return { ...base, ...zero, storageUsedPct: 0 };
+  if (!sb || !SUPABASE_SECRET_KEY) throw new Error("Usage aggregation requires the service-role client");
+  const aggregate = await cachedAggregate(redisKey("paid-usage", userId), 30, async () => {
+    const { data, error } = await sb.rpc("paid_usage_aggregate", { p_user: userId });
+    if (error || !data) throw new Error("Paid usage aggregate unavailable");
+    return { ...(Object.fromEntries(Object.keys(zero).map(key => [key, Math.max(0, Number(data[key]) || 0)])) as typeof zero), events: Array.isArray(data.events) ? data.events.slice(0, 100) : [] };
+  });
+  return { ...base, ...aggregate, storageUsedPct: Math.min(100, Math.round(aggregate.storageUsedBytes / Math.max(1, storageLimitBytes) * 100)) };
 }
 
 app.get("/api/usage/summary", requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const sb = getSupabaseServerClient(req.authToken);
-    const summary = await buildUsageSummary(sb, req.authUser?.id || "", req.authUser?.email);
+    const summary = await buildUsageSummary(sb, req.authUser?.id || "", req.authUser?.email, req.authToken);
     return res.json(summary);
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || "Failed to load usage summary" });
@@ -5574,7 +5479,7 @@ app.get("/api/usage/summary", requireAuth, async (req: AuthenticatedRequest, res
 app.get("/api/usage/export", requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const sb = getSupabaseServerClient(req.authToken);
-    const summary = await buildUsageSummary(sb, req.authUser?.id || "", req.authUser?.email);
+    const summary = await buildUsageSummary(sb, req.authUser?.id || "", req.authUser?.email, req.authToken);
     const format = String(req.query.format || "csv").toLowerCase();
 
     if (format === "json") {
@@ -5664,7 +5569,7 @@ app.get("/api/legal/status", requireAuth, async (req: AuthenticatedRequest, res)
     const appStateRes = await sb
       .from("user_app_state")
       .select("settings")
-      .or(`user_id.eq.${userId},auth_user_id.eq.${userId}`)
+      .or(`auth_user_id.eq.${userId},and(auth_user_id.is.null,user_id.eq.${userId})`)
       .maybeSingle();
 
     const storedLegal = appStateRes.data?.settings?.legalVerifications;
@@ -5777,23 +5682,13 @@ app.post("/api/legal/consent", requireAuth, async (req: AuthenticatedRequest, re
       profileUpdates.marketing_consent_updated_at = nowIso;
     }
 
-    // Attempt profile upsert (gracefully skip missing legal columns if schema wasn't re-run)
-    const profAttempt = await sb.from("profiles").upsert(profileUpdates, { onConflict: "id" });
-    if (profAttempt.error) {
-      await sb.from("profiles").upsert(
-        {
-          id: userId,
-          email: req.authUser?.email || "",
-          updated_at: nowIso,
-        },
-        { onConflict: "id" }
-      );
-    }
+    const profAttempt = await sb.from("profiles").upsert(profileUpdates, { onConflict: "id" }).select("terms_accepted_at,terms_version,privacy_accepted_at,dpa_accepted_at,cookie_consent,marketing_consent,marketing_consent_updated_at").single();
+    if (profAttempt.error) return res.status(503).json({ error: "Consent could not be saved. Retry when the database is available." });
 
     // Build audit log entry
     const logEntry = {
       user_id: userId,
-      document_code: String(documentCode || (termsAccepted ? "01-02" : cookieConsent ? "04" : "06")),
+      document_code: String(documentCode || (termsAccepted ? "01-02" : cookieConsent ? "04" : "06")).slice(0, 64),
       document_version: LEGAL_DOC_VERSION,
       action: String(
         action ||
@@ -5806,58 +5701,30 @@ app.post("/api/legal/consent", requireAuth, async (req: AuthenticatedRequest, re
             : cookieConsent
             ? "COOKIE_PREFERENCES_UPDATED"
             : "LEGAL_ACKNOWLEDGED")
-      ),
+      ).slice(0, 80),
       metadata: {
         termsAccepted: Boolean(termsAccepted),
         privacyAccepted: Boolean(privacyAccepted),
         dpaAccepted: Boolean(dpaAccepted),
         marketingConsent: typeof marketingConsent === "boolean" ? marketingConsent : undefined,
-        cookieConsent: cookieConsent || undefined,
+        cookieConsent: profileUpdates.cookie_consent || undefined,
       },
       created_at: nowIso,
     };
 
-    await sb.from("legal_consent_logs").insert(logEntry).then(
-      () => {},
-      () => {}
-    );
-
-    // Mirror to user_app_state.settings.legalVerifications for universal schema compatibility
-    const existingState = await sb
-      .from("user_app_state")
-      .select("settings")
-      .eq("user_id", userId)
-      .maybeSingle();
-
-    const prevSettings = (existingState.data?.settings && typeof existingState.data.settings === "object")
-      ? existingState.data.settings
-      : {};
-    const prevLegal = (prevSettings.legalVerifications && typeof prevSettings.legalVerifications === "object")
-      ? prevSettings.legalVerifications
-      : {};
-    const prevLogs = Array.isArray(prevLegal.logs) ? prevLegal.logs : [];
-
+    const logged = await sb.from("legal_consent_logs").insert(logEntry).select("id, document_code, document_version, action, metadata, created_at").single();
+    if (logged.error) return res.status(503).json({ error: "Consent audit record could not be confirmed. Please retry." });
+    const profile = profAttempt.data;
     const mergedLegal = {
-      ...prevLegal,
-      ...(termsAccepted ? { termsAcceptedAt: nowIso, termsVersion: LEGAL_DOC_VERSION } : {}),
-      ...(privacyAccepted ? { privacyAcceptedAt: nowIso } : {}),
-      ...(dpaAccepted ? { dpaAcceptedAt: nowIso } : {}),
-      ...(profileUpdates.cookie_consent ? { cookieConsent: profileUpdates.cookie_consent } : {}),
-      ...(typeof marketingConsent === "boolean"
-        ? { marketingConsent, marketingConsentUpdatedAt: nowIso }
-        : {}),
-      logs: [{ id: `log-${Date.now()}`, ...logEntry }, ...prevLogs].slice(0, 25),
+      termsAcceptedAt: profile.terms_accepted_at,
+      termsVersion: profile.terms_version,
+      privacyAcceptedAt: profile.privacy_accepted_at,
+      dpaAcceptedAt: profile.dpa_accepted_at,
+      cookieConsent: profile.cookie_consent,
+      marketingConsent: profile.marketing_consent,
+      marketingConsentUpdatedAt: profile.marketing_consent_updated_at,
+      logs: [logged.data],
     };
-
-    await sb.from("user_app_state").upsert(
-      {
-        user_id: userId,
-        auth_user_id: userId,
-        settings: { ...prevSettings, legalVerifications: mergedLegal },
-        updated_at: nowIso,
-      },
-      { onConflict: "user_id" }
-    );
 
     return res.json({
       verified: true,
@@ -5868,6 +5735,23 @@ app.post("/api/legal/consent", requireAuth, async (req: AuthenticatedRequest, re
     return res.status(500).json({ error: err?.message || "Failed to record UNISON legal verification" });
   }
 });
+
+async function fetchExportRows(makeQuery: () => any): Promise<{data: any[]; error: any}> {
+  const all: any[] = [];
+  let last: string | undefined;
+  for (;;) {
+    let query = makeQuery();
+    if (last) query = query.gt("id", last);
+    const result = await query.order("id", { ascending: true }).limit(250);
+    if (result.error) return { data: [], error: result.error };
+    const page = result.data || [];
+    if (!page.length) return { data: all, error: null };
+    all.push(...page);
+    const next = String(page[page.length - 1].id);
+    if (next === last || all.length > 100_000) return { data: [], error: new Error("Export row limit exceeded") };
+    last = next;
+  }
+}
 
 app.get("/api/legal/export-data", requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
@@ -5892,19 +5776,22 @@ app.get("/api/legal/export-data", requireAuth, async (req: AuthenticatedRequest,
       stateRes,
     ] = await Promise.all([
       sb.from("profiles").select("*").eq("id", userId).maybeSingle(),
-      sb.from("organizations").select("*").eq("owner_id", userId),
-      sb.from("workspaces").select("*").or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("jottings").select("*").or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("workspace_files").select("*").or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("document_versions").select("*").or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("mindmaps").select("*").or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("document_comments").select("*").or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("workspace_members").select("*").eq("owner_id", userId),
-      sb.from("usage_events").select("*").eq("user_id", userId),
-      sb.from("legal_consent_logs").select("*").eq("user_id", userId),
-      sb.from("user_app_state").select("*").or(`user_id.eq.${userId},auth_user_id.eq.${userId}`).maybeSingle(),
+      fetchExportRows(() => sb.from("organizations").select("*").eq("owner_id", userId)),
+      fetchExportRows(() => sb.from("workspaces").select("*").or(`auth_user_id.eq.${userId},and(auth_user_id.is.null,user_id.eq.${userId})`)),
+      fetchExportRows(() => sb.from("jottings").select("*").or(`auth_user_id.eq.${userId},and(auth_user_id.is.null,user_id.eq.${userId})`)),
+      fetchExportRows(() => sb.from("workspace_files").select("*").or(`auth_user_id.eq.${userId},and(auth_user_id.is.null,user_id.eq.${userId})`)),
+      fetchExportRows(() => sb.from("document_versions").select("*").or(`auth_user_id.eq.${userId},and(auth_user_id.is.null,user_id.eq.${userId})`)),
+      fetchExportRows(() => sb.from("mindmaps").select("*").or(`auth_user_id.eq.${userId},and(auth_user_id.is.null,user_id.eq.${userId})`)),
+      fetchExportRows(() => sb.from("document_comments").select("*").or(`auth_user_id.eq.${userId},and(auth_user_id.is.null,user_id.eq.${userId})`)),
+      fetchExportRows(() => sb.from("workspace_members").select("*").eq("owner_id", userId)),
+      fetchExportRows(() => sb.from("usage_events").select("*").eq("user_id", userId)),
+      fetchExportRows(() => sb.from("legal_consent_logs").select("*").eq("user_id", userId)),
+      sb.from("user_app_state").select("*").or(`auth_user_id.eq.${userId},and(auth_user_id.is.null,user_id.eq.${userId})`).maybeSingle(),
     ]);
 
+    if ([profileRes, orgsRes, workspacesRes, jottingsRes, filesRes, versionsRes, mindmapsRes, commentsRes, membersRes, usageRes, logsRes, stateRes].some(result => result.error)) {
+      return res.status(503).json({ error: "Data export incomplete; retry when all database sources are available." });
+    }
     const exportBundle = {
       controller: "UNISON",
       legalAuthority: "GDPR Article 15 (Right of Access) & Article 20 (Data Portability)",
@@ -5946,7 +5833,7 @@ app.delete("/api/legal/account", requireAuth, async (req: AuthenticatedRequest, 
     const userId = req.authUser?.id || "";
     const userEmail = (req.authUser?.email || "").trim().toLowerCase();
 
-    if (!sb || !userId) {
+    if (!sb || !userId || !SUPABASE_SECRET_KEY) {
       return res.status(503).json({ error: "Supabase backend credentials are not configured." });
     }
 
@@ -5960,22 +5847,28 @@ app.delete("/api/legal/account", requireAuth, async (req: AuthenticatedRequest, 
       return res.status(400).json({ error: 'Please type "DELETE MY ACCOUNT" exactly to confirm permanent erasure.' });
     }
 
-    // Cascade deletion across all user-scoped tables under GDPR Article 17
-    await Promise.allSettled([
-      sb.from("usage_events").delete().eq("user_id", userId),
-      sb.from("legal_consent_logs").delete().eq("user_id", userId),
-      sb.from("workspace_members").delete().eq("owner_id", userId),
-      sb.from("document_comments").delete().or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("document_versions").delete().or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("mindmaps").delete().or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("workspace_files").delete().or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("jottings").delete().or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("workspaces").delete().or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("user_app_state").delete().or(`user_id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("unison_users").delete().or(`id.eq.${userId},auth_user_id.eq.${userId}`),
-      sb.from("organizations").delete().eq("owner_id", userId),
-      sb.from("profiles").delete().eq("id", userId),
-    ]);
+    // Freeze cloud writes first; retries are safe and keep the account available
+    // only for authentication/support until object and database cleanup completes.
+    if (process.env.RAZORPAY_KEY_ID) {
+      const billing = await sb.from('billing_subscriptions').select('status').eq('user_id',userId).maybeSingle();
+      if (billing.error) return res.sendStatus(503);
+      if (billing.data && !['cancelled','expired','completed'].includes(billing.data.status)) return res.status(409).json({error:'Cancel your subscription and confirm it has ended before deleting your account.'});
+    }
+    const started = await sb.rpc("begin_account_erasure", { p_user: userId });
+    if (started.error) return res.status(503).json({ deleted: false, error: "Account erasure could not be initiated." });
+    let storageComplete = false;
+    for (let batch = 0; batch < 100; batch++) {
+      const { data: paths, error } = await sb.rpc("list_account_erasure_objects", { p_user: userId });
+      if (error || !Array.isArray(paths)) break;
+      if (paths.length === 0) { storageComplete = true; break; }
+      // Storage API, not manual SQL metadata deletion.
+      if (paths.some((path: unknown) => typeof path !== "string" || !path.startsWith(userId + "/"))) break;
+      const removed = await sb.storage.from("jotting-files").remove(paths);
+      if (removed.error) break;
+    }
+    if (!storageComplete) return res.status(503).json({ deleted: false, erasurePending: true, error: "Cloud storage cleanup pending. Retry deletion or contact support." });
+    const cleanup = await sb.rpc("erase_account_cloud_rows", { p_user: userId });
+    if (cleanup.error) return res.status(503).json({ deleted: false, erasurePending: true, error: "Database cleanup pending. Retry deletion or contact support." });
 
     let authUserDeleted = false;
     if (SUPABASE_SECRET_KEY) {
@@ -5987,8 +5880,14 @@ app.delete("/api/legal/account", requireAuth, async (req: AuthenticatedRequest, 
       }
     }
 
+    if (!authUserDeleted) return res.status(503).json({ deleted: false, error: "Account removal could not be confirmed. Contact support." });
+    for (const [key, value] of verifiedTokenCache) {
+      if (value.user.id === userId) verifiedTokenCache.delete(key);
+    }
     return res.json({
       deleted: true,
+      erasureComplete: false,
+      message: "Cloud database rows, listed file objects and authentication account deleted. Backup retention, device vaults and integration data erasure require separate verification.",
       authUserDeleted,
       erasedAt: new Date().toISOString(),
       controller: "UNISON",
@@ -6088,7 +5987,7 @@ const findRowBySlugOrTreeOrId = async (
     Boolean(r) &&
     !isRowTrashedPublic(r) &&
     (Boolean(r.is_public) ||
-      (Boolean(requesterId) && (r.user_id === requesterId || r.auth_user_id === requesterId)));
+      (Boolean(requesterId) && canonicalWorkspaceOwner(r) === requesterId));
 
   const pickBestTreeRow = (rows: any[]) =>
     rows.find(
@@ -6168,6 +6067,8 @@ app.get("/api/public/jotting/:slugOrId/preview", publicReadRateLimiter, async (r
 
     const { row, matchedViaTreeSlug } = await findRowBySlugOrTreeOrId(sb, slugOrId, [
       "id",
+      "user_id",
+      "auth_user_id",
       "title",
       "author",
       "is_public",
@@ -6178,7 +6079,7 @@ app.get("/api/public/jotting/:slugOrId/preview", publicReadRateLimiter, async (r
       "deleted_at",
     ]);
 
-    if (!row) {
+    if (!row || await readCloudPlan(canonicalWorkspaceOwner(row) || "") === "free") {
       return res.status(404).json({ error: "Shared document not found or not published." });
     }
 
@@ -6242,7 +6143,7 @@ app.get("/api/public/jotting/:slugOrId", publicReadRateLimiter, optionalAuth, as
 
     const sanitizeRowForViewer = (row: any) => {
       if (!row || isRowTrashedPublic(row)) return null;
-      const isOwner = Boolean(requesterId && (row.user_id === requesterId || row.auth_user_id === requesterId));
+      const isOwner = Boolean(requesterId && canonicalWorkspaceOwner(row) === requesterId);
       if (!row.is_public && !isOwner) return null;
       const { user_id: _uid, auth_user_id: _auid, ...safeDoc } = row;
       return safeDoc;
@@ -6275,12 +6176,12 @@ app.get("/api/public/jotting/:slugOrId", publicReadRateLimiter, optionalAuth, as
     );
     const safeMatchedDoc = sanitizeRowForViewer(matchedRow);
 
-    if (!matchedRow || !safeMatchedDoc) {
+    if (!matchedRow || !safeMatchedDoc || await readCloudPlan(canonicalWorkspaceOwner(matchedRow) || "") === "free") {
       return res.status(404).json({ error: "Shared document not found or not published." });
     }
 
     const isOwner = Boolean(
-      requesterId && (matchedRow.user_id === requesterId || matchedRow.auth_user_id === requesterId)
+      requesterId && canonicalWorkspaceOwner(matchedRow) === requesterId
     );
     const rowScope = getPropValue(matchedRow, "__unison_share_scope__");
     const rowTreeSlug = getPropValue(matchedRow, "__unison_tree_share_slug__");
@@ -6321,7 +6222,7 @@ app.get("/api/public/jotting/:slugOrId", publicReadRateLimiter, optionalAuth, as
 
     // Entire file tree access: gather all active, non-expired, published markdown jottings belonging to this tree
     let graphDocuments: any[] = isMarkdownRow(safeMatchedDoc) ? [safeMatchedDoc] : [];
-    const ownerId = String(matchedRow.user_id || matchedRow.auth_user_id || "").trim();
+    const ownerId = canonicalWorkspaceOwner(matchedRow).trim();
     if (ownerId) {
       const useOrAuthFilter = isServerUuid(ownerId);
       let siblingRes = await runServerJottingSelect<any[]>(
@@ -6334,7 +6235,7 @@ app.get("/api/public/jotting/:slugOrId", publicReadRateLimiter, optionalAuth, as
             .order("updated_at", { ascending: false })
             .limit(500);
           query = useOrAuthFilter
-            ? query.or(`user_id.eq.${ownerId},auth_user_id.eq.${ownerId}`)
+            ? query.or(`auth_user_id.eq.${ownerId},and(auth_user_id.is.null,user_id.eq.${ownerId})`)
             : query.eq("user_id", ownerId);
           return query;
         }
@@ -6356,7 +6257,7 @@ app.get("/api/public/jotting/:slugOrId", publicReadRateLimiter, optionalAuth, as
       const rows = siblingRes.data;
       const targetTreeSlug = rowTreeSlug || (matchedViaTreeSlug ? slugOrId : undefined);
       const safeList = (rows || [])
-        .filter((r: any) => isMarkdownRow(r) && !isRowTrashedPublic(r) && Boolean(r.is_public))
+        .filter((r: any) => canonicalWorkspaceOwner(r) === ownerId && isMarkdownRow(r) && !isRowTrashedPublic(r) && Boolean(r.is_public))
         .filter((r: any) => {
           const rTreeSlug = getPropValue(r, "__unison_tree_share_slug__");
           const rShareScope = getPropValue(r, "__unison_share_scope__");
@@ -6406,8 +6307,11 @@ app.get("/api/public/jotting/:slugOrId", publicReadRateLimiter, optionalAuth, as
 
 // Scoped guest code-block execution for published shared documents:
 // Executes ONLY the exact author-saved code block stored in Supabase (never arbitrary user-supplied code).
-app.post("/api/public/jotting/:slugOrId/execute-block", publicExecRateLimiter, optionalAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/public/jotting/:slugOrId/execute-block", publicExecRateLimiter, optionalAuth, admitExecution, async (req: AuthenticatedRequest, res) => {
   try {
+    if (process.env.NODE_ENV === "production" && !getRunnerWorker()) {
+      return res.status(503).json(runnerFailure("Code execution unavailable: dedicated sandbox worker is not configured."));
+    }
     if (!loadAdminState().featureFlags.codeRunner) {
       return res.status(503).json({
         stdout: "",
@@ -6457,10 +6361,11 @@ app.post("/api/public/jotting/:slugOrId/execute-block", publicExecRateLimiter, o
 
     const isReadableRow = (row: any, scope: "file" | "tree") => {
       if (!row || isRowTrashedPublic(row)) return false;
-      const isOwner = Boolean(requesterId && (row.user_id === requesterId || row.auth_user_id === requesterId));
+      const isOwner = Boolean(requesterId && canonicalWorkspaceOwner(row) === requesterId);
       if (isOwner) return true;
       if (!row.is_public) return false;
-      return isShareTimestampActive(getEffectiveRowExpiry(row, scope));
+      const expiry = getEffectiveRowExpiry(row, scope);
+      return Boolean(expiry && isShareTimestampActive(expiry));
     };
 
     const execSelectCols = [
@@ -6484,7 +6389,7 @@ app.post("/api/public/jotting/:slugOrId/execute-block", publicExecRateLimiter, o
     );
 
     let docRow: any = null;
-    if (matchedRow) {
+    if (matchedRow && await readCloudPlan(canonicalWorkspaceOwner(matchedRow) || "") !== "free") {
       const matchedTreeSlug = getPropValue(matchedRow, "__unison_tree_share_slug__");
       const matchedRowScope = getPropValue(matchedRow, "__unison_share_scope__");
       const accessScope: "file" | "tree" =
@@ -6501,8 +6406,8 @@ app.post("/api/public/jotting/:slugOrId/execute-block", publicExecRateLimiter, o
             : noteQuery.eq("is_public", true).maybeSingle();
         });
         if (noteRow && isReadableRow(noteRow, "tree")) {
-          const noteOwnerId = noteRow.user_id || noteRow.auth_user_id || "";
-          const matchedOwnerId = matchedRow.user_id || matchedRow.auth_user_id || "";
+          const noteOwnerId = canonicalWorkspaceOwner(noteRow);
+          const matchedOwnerId = canonicalWorkspaceOwner(matchedRow);
           const noteTreeSlug = getPropValue(noteRow, "__unison_tree_share_slug__");
           const noteShareScope = getPropValue(noteRow, "__unison_share_scope__");
           const sameOwner = Boolean(noteOwnerId && matchedOwnerId && noteOwnerId === matchedOwnerId);
@@ -6715,21 +6620,22 @@ app.get(["/auth/callback", "/auth/callback/"], (_req, res) => {
 });
 
 // Register Developer CMS Management Routes (/api/cms/*) & External App API v1 (/api/v1/*)
-registerCmsRoutes(app, {
+if (hostedFileStateEnabled) registerCmsRoutes(app, {
   requireAuth,
   isDeveloperAccount,
   getSupabaseServerClient,
 });
 
 // Register Embeddable Canvas & Widgets API (/api/v1/canvas/*), Developer Usage Profile (/api/developer/*), & Hosted SDK (/sdk/*)
-registerCanvasApiRoutes(app, {
-  requireAuth,
+if (hostedFileStateEnabled) registerCanvasApiRoutes(app, {
+  hasCloudStorage: async userId => (await readCloudPlan(userId)) !== "free",
+  requireAuth: (req, res, next) => requireAuth(req, res, () => { void requireCloudStorage(req, res, next); }),
   isDeveloperAccount,
   getSupabaseServerClient,
 });
 
 // Register Industrial Admin Operations Console API (/api/admin/*) & Public Runtime Controls (/api/platform/runtime)
-registerAdminRoutes(app, {
+if (hostedFileStateEnabled) registerAdminRoutes(app, {
   requireAuth,
   isAdminAccount: isDeveloperAccount,
   getSupabaseServerClient,
@@ -6737,7 +6643,7 @@ registerAdminRoutes(app, {
 });
 
 // Register JottingLabs Universal Agentic Studio API (/api/studio/* & /api/agent/*)
-registerStudioRoutes(app, {
+if (hostedFileStateEnabled) registerStudioRoutes(app, {
   requireAuth,
   isDeveloperAccount,
 });
@@ -6747,11 +6653,14 @@ const workspaceSyncHarness = createWorkspaceSyncHarnessRuntime({
   requireAuth,
   isDeveloperAccount,
   verifySupabaseJwt,
+  hasCloudStorage: async (userId) => (await readCloudPlan(userId)) !== "free",
 });
-workspaceSyncHarness.registerRoutes(app);
+if (hostedFileStateEnabled) workspaceSyncHarness.registerRoutes(app);
+else app.use(["/api/cms", "/api/v1", "/api/developer", "/api/admin", "/api/studio", "/api/agent", "/api/workspace/sync", "/sdk"], (_req, res) => res.status(503).json({ error: "Hosted file-state features are unavailable on this deployment." }));
 
 // Liveness & Optional Deep Readiness Health Probe (?deep=true checks live Supabase reachability & sandbox tools)
 app.get("/api/health", async (req, res) => {
+  if (req.query.deep !== "true") return res.status(200).json({ status: "ok" });
   const supabaseConfigured = Boolean(SUPABASE_URL && (SUPABASE_SECRET_KEY || SUPABASE_PUBLISHABLE_KEY));
   const payload: Record<string, unknown> = {
     status: "ok",
@@ -6760,11 +6669,14 @@ app.get("/api/health", async (req, res) => {
     uptimeSec: Math.round(process.uptime()),
     sandbox: {
       prlimitAvailable: Boolean(detectPrlimitBinary()),
+      hostedExecutionConfigured: Boolean(getRunnerWorker()),
+      interactiveHostedExecution: false,
     },
     supabaseConfigured,
     supabaseConfigIssue: SUPABASE_CONFIG_ISSUE,
     aiConfigured: Boolean(process.env.GEMINI_API_KEY),
     emailConfigured: Boolean(process.env.RESEND_API_KEY),
+    persistentStatePathConfigured: Boolean(process.env.JOTTINGS_STATE_DIR),
   };
 
   if (req.query.deep === "true") {
@@ -6789,13 +6701,13 @@ app.get("/api/health", async (req, res) => {
       rssMb: Math.round(mem.rss / 1024 / 1024),
       heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
     };
-    if (supabaseConfigured && supabaseReachable === false) {
+    if ((process.env.NODE_ENV === "production" && (!supabaseConfigured || !SUPABASE_PUBLISHABLE_KEY)) || (supabaseConfigured && supabaseReachable === false)) {
       payload.status = "degraded";
-      return res.status(503).json(payload);
+      return res.status(503).json({ status: "degraded" });
     }
   }
 
-  return res.status(200).json(payload);
+  return res.status(200).json({ status: "ok" });
 });
 
 // Project Archive Download (Disabled in production unless explicitly opted in & strictly restricted to verified developer accounts)
@@ -6812,6 +6724,7 @@ app.get("/api/project/download", requireAuth, async (req: AuthenticatedRequest, 
     const excludedDirs = new Set([
       "node_modules",
       "dist",
+      "build",
       ".git",
       ".aistudio",
       ".next",
@@ -6933,7 +6846,7 @@ async function resolveServerUserEntitlement(req: AuthenticatedRequest): Promise<
 }
 
 // Authenticated: get or auto-provision current user's personal profile + live posts
-app.get("/api/profiles/me", requireAuth, async (req: AuthenticatedRequest, res) => {
+app.get("/api/profiles/me", requireAuth, requireCloudStorage, async (req: AuthenticatedRequest, res) => {
   try {
     if (!req.authUser?.id) {
       return res.status(401).json({ error: "Authentication required." });
@@ -6955,7 +6868,7 @@ app.get("/api/profiles/me", requireAuth, async (req: AuthenticatedRequest, res) 
 });
 
 // Authenticated: update current user's personal profile
-app.put("/api/profiles/me", requireAuth, async (req: AuthenticatedRequest, res) => {
+app.put("/api/profiles/me", requireAuth, requireCloudStorage, async (req: AuthenticatedRequest, res) => {
   try {
     if (!req.authUser?.id) {
       return res.status(401).json({ error: "Authentication required." });
@@ -7023,10 +6936,10 @@ app.get("/api/profiles/check-handle", publicReadRateLimiter, optionalAuth, (req:
 const LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED = false;
 
 // Public: view anyone's profile (no private data/email; live lists visible when public or developer-owned)
-app.get("/api/profiles/public/:handle", publicReadRateLimiter, (req, res) => {
+app.get("/api/profiles/public/:handle", publicReadRateLimiter, async (req, res) => {
   const handle = String(req.params.handle || "");
   const bundle = getPublicProfileByHandle(handle);
-  if (!bundle) {
+  if (!bundle || await readCloudPlan(getLiveContentOwner("profile", handle) || "").catch(() => "free") === "free") {
     return res.status(404).json({ error: "Profile not found." });
   }
   const isDevOwner = bundle.profile.planTier === "developer";
@@ -7041,7 +6954,7 @@ app.get("/api/profiles/public/:handle", publicReadRateLimiter, (req, res) => {
 });
 
 // Developer/Pro-only (server-enforced): publish or live-sync a workspace for anyone to view
-app.post("/api/live/publish-workspace", requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/live/publish-workspace", requireAuth, requireCloudStorage, async (req: AuthenticatedRequest, res) => {
   try {
     if (!req.authUser?.id) {
       return res.status(401).json({ error: "Authentication required." });
@@ -7115,7 +7028,7 @@ app.delete("/api/live/publish-workspace/:workspaceId", requireAuth, (req: Authen
 });
 
 // Developer/Pro-only (server-enforced): publish or live-sync a specific jotting
-app.post("/api/live/publish-jotting", requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post("/api/live/publish-jotting", requireAuth, requireCloudStorage, async (req: AuthenticatedRequest, res) => {
   try {
     if (!req.authUser?.id) {
       return res.status(401).json({ error: "Authentication required." });
@@ -7192,15 +7105,26 @@ app.delete("/api/live/publish-jotting/:docId", requireAuth, (req: AuthenticatedR
 });
 
 // Public: explore live Pro workspaces, live jottings, and member profiles (hidden while under production unless enabled)
-app.get("/api/live/feed", publicReadRateLimiter, (_req, res) => {
+app.get("/api/live/feed", publicReadRateLimiter, async (_req, res) => {
   if (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED) {
     return res.status(404).json({ error: "Explore Live Community is currently unavailable." });
   }
-  return res.json(getPublicLiveFeed());
+  const ids = getPublicFeedCandidateOwners().filter(id => /^[0-9a-f-]{36}$/i.test(id));
+  const sb = getSupabaseServerClient();
+  if (!sb || !SUPABASE_SECRET_KEY) return res.status(503).json({ error: "Feed unavailable." });
+  const paid = new Set<string>();
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    const { data, error } = await sb.from("profiles").select("id").in("id", ids.slice(offset, offset + 100)).in("plan_tier", ["pro","team","developer"]);
+    if (error) return res.status(503).json({ error: "Feed unavailable." });
+    for (const row of data || []) paid.add(row.id);
+  }
+  return res.json(getPublicLiveFeed(paid));
 });
 
 // Public: read a live posted workspace (viewable by link when public or published by verified developer)
-app.get("/api/live/workspace/:slug", publicReadRateLimiter, (req, res) => {
+app.get("/api/live/workspace/:slug", publicReadRateLimiter, async (req, res) => {
+  const ownerId = getLiveContentOwner("workspace", String(req.params.slug || ""));
+  if (!ownerId || await readCloudPlan(ownerId).catch(() => "free") === "free") return res.status(404).json({ error: "Live content not found." });
   const silent = req.query.silent === "1";
   const ws = getLiveWorkspaceBySlug(String(req.params.slug || ""), !silent);
   if (!ws || (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED && ws.ownerProfile?.planTier !== "developer")) {
@@ -7210,7 +7134,9 @@ app.get("/api/live/workspace/:slug", publicReadRateLimiter, (req, res) => {
 });
 
 // Public: read a live posted jotting (viewable by link when public or published by verified developer)
-app.get("/api/live/jotting/:slug", publicReadRateLimiter, (req, res) => {
+app.get("/api/live/jotting/:slug", publicReadRateLimiter, async (req, res) => {
+  const ownerId = getLiveContentOwner("jotting", String(req.params.slug || ""));
+  if (!ownerId || await readCloudPlan(ownerId).catch(() => "free") === "free") return res.status(404).json({ error: "Live content not found." });
   const silent = req.query.silent === "1";
   const jot = getLiveJottingBySlug(String(req.params.slug || ""), !silent);
   if (!jot || (!LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED && jot.ownerProfile?.planTier !== "developer")) {
@@ -7222,6 +7148,8 @@ app.get("/api/live/jotting/:slug", publicReadRateLimiter, (req, res) => {
 // ============================================================================
 // SEO Crawling (robots.txt, sitemap.xml), Public Contact & Consent-Gated Analytics
 // ============================================================================
+import { tools as publicTools, toolFor } from './src/lib/publicTools';
+import { countEvent, sponsor } from './src/server/launchMetrics';
 function resolvePublicBaseOrigin(req: Request): string {
   if (configuredAppOrigin) return configuredAppOrigin;
   if (renderExternalOrigin) return renderExternalOrigin;
@@ -7258,6 +7186,7 @@ app.get("/sitemap.xml", (req, res) => {
   const origin = resolvePublicBaseOrigin(req);
   const lastMod = new Date().toISOString().slice(0, 10);
   const publicUrls = [
+    ...Object.keys(publicTools).map(slug => ({loc: '/tools/'+slug, changefreq:'monthly', priority:'0.8'})),
     { loc: "/", changefreq: "weekly", priority: "1.0" },
     { loc: "/login", changefreq: "monthly", priority: "0.7" },
     { loc: "/signup", changefreq: "monthly", priority: "0.8" },
@@ -7283,7 +7212,7 @@ app.get("/sitemap.xml", (req, res) => {
   return res.send(xml);
 });
 
-const publicFormRateLimiter = rateLimit({
+const publicFormRateLimiter = distributedRateLimit("server:publicFormRateLimiter", {
   windowMs: 15 * 60 * 1000,
   max: 25,
   standardHeaders: true,
@@ -7321,26 +7250,27 @@ const analyticsEventSchema = z.object({
   ts: z.string().optional(),
 });
 
-const aggregatedAnalyticsCounts = new Map<string, number>();
+app.get("/api/tools/sponsor", publicReadRateLimiter, (_req,res) => {
+  res.json(sponsor(process.env.SPONSOR_NAME, process.env.SPONSOR_URL));
+});
 
 app.post("/api/analytics/event", publicReadRateLimiter, (req, res) => {
   const parsed = analyticsEventSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ ok: false });
   }
-  const key = `${parsed.data.event}:${parsed.data.path || "/"}`;
-  aggregatedAnalyticsCounts.set(key, (aggregatedAnalyticsCounts.get(key) || 0) + 1);
+  if (!countEvent(parsed.data.event)) return res.status(400).json({ok:false});
   return res.status(202).json({ ok: true });
 });
 
 // Vite middleware & Static Serving
 async function startServer() {
   const server = http.createServer(app);
-  attachStudioCollabWebSocket(server, {
+  if (hostedFileStateEnabled) attachStudioCollabWebSocket(server, {
     verifySupabaseJwt,
     isDeveloperAccount,
   });
-  workspaceSyncHarness.attachWebSocket(server);
+  if (hostedFileStateEnabled) workspaceSyncHarness.attachWebSocket(server);
   const entryFile =
     typeof __filename !== "undefined"
       ? __filename
@@ -7361,11 +7291,15 @@ async function startServer() {
     distCandidates.find((p) => fs.existsSync(path.join(p, "index.html"))) ||
     path.join(process.cwd(), "dist");
   const hasBuiltDist = fs.existsSync(path.join(resolvedDistPath, "index.html"));
-  const isDev =
-    process.env.NODE_ENV !== "production" && !runningCompiledBundle
-      ? true
-      : !hasBuiltDist;
+  const isDev = process.env.NODE_ENV !== "production" && !runningCompiledBundle;
+  if (!isDev && !hasBuiltDist) throw new Error("Production frontend build missing. Run the build before starting.");
 
+  app.use("/api", (_req, res) => res.status(404).json({ error: "API route not found." }));
+  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    const status = err?.type === "entity.too.large" ? 413 : err?.type === "entity.parse.failed" ? 400 : 500;
+    return res.status(status).json({ error: status === 413 ? "Request payload too large." : status === 400 ? "Malformed JSON request." : "Internal server error." });
+  });
   if (isDev) {
     const enableHmr = process.env.ENABLE_HMR === "true" && process.env.DISABLE_HMR !== "true";
     // Dynamically import Vite only in development so production server.cjs stays independent of vite
@@ -7444,10 +7378,21 @@ export class ErrorOverlay {}
   } else {
     const distPath = resolvedDistPath;
 
+    const toolShell = fs.readFileSync(path.join(distPath, 'index.html'), 'utf8');
+    app.get('/tools/:slug', (req,res,next) => {
+      const key = toolFor(req.path);
+      if (!key) return next();
+      const [title,description] = publicTools[key];
+      res.type('html').send(toolShell
+        .replace(/<title>.*?<\/title>/, '<title>'+title+' | Jottings</title>')
+        .replace(/<meta\s+name="description"[^>]*>/, '<meta name="description" content="'+description+'"/>')
+        .replace(/<link[^>]*rel="canonical"[^>]*>/g, ''));
+    });
+
     // Never expose the bundled server runtime file from dist/
     app.use((req, res, next) => {
       const p = req.path.toLowerCase();
-      if (p === "/server.cjs" || p.endsWith(".cjs")) {
+      if (p.endsWith(".cjs") || p.endsWith(".cjs.map")) {
         return res.status(404).end();
       }
       return next();
@@ -7481,6 +7426,16 @@ export class ErrorOverlay {}
     });
   }
 
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    server.close(() => process.exit(0));
+    server.closeIdleConnections();
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
   server.on("error", (err: any) => {
     if (err.code === "EADDRINUSE") {
       console.error(`[Jottings Server] Port ${PORT} already in use. Exiting cleanly for fresh restart.`);
@@ -7490,8 +7445,9 @@ export class ErrorOverlay {}
     }
   });
 
-  server.listen(PORT, "0.0.0.0", () => {
-    console.log(`[Jottings Server] Running at http://0.0.0.0:${PORT}`);
+  const bindHost = process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
+  server.listen(PORT, bindHost, () => {
+    console.log(`[Jottings Server] Running at http://${bindHost}:${PORT}`);
     // Non-blocking background verification of compiler environment
     ensureCompilerEnvironment().catch((err: any) =>
       console.warn("[Code Runner] Background compiler check note:", err.message)
@@ -7499,5 +7455,8 @@ export class ErrorOverlay {}
   });
 }
 
-startServer();
+startServer().catch((err: unknown) => {
+  logger.error("server_start_failed", { error: err instanceof Error ? err.message : String(err) });
+  process.exit(1);
+});
 

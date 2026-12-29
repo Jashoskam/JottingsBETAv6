@@ -1698,11 +1698,11 @@ X-API-Key: jl_live_your_secret_key`}
                     </span>
                   </div>
                   <p className="text-xs text-sky-100/65">
-                    Updates immediately via Server-Sent Events when the developer mints or revokes a key. Only safe masked prefixes are displayed here.
+                    The live aggregate count updates when keys are minted or revoked. Credential names, prefixes and permissions remain private.
                   </p>
                   {catalog.latestKeys.length === 0 ? (
                     <div className="rounded-xl border border-sky-200/[0.12] bg-[#040a1a]/60 p-4 text-xs text-sky-100/70">
-                      No active API keys have been minted yet. Sign in with the developer account and open <strong className="text-white">CMS &amp; API Console → API Keys</strong> to provision your first key.
+                      API key details are private. Authorized developers can open <strong className="text-white">CMS &amp; API Console → API Keys</strong> to provision your first key.
                     </div>
                   ) : (
                     <div className="rounded-xl border border-sky-200/[0.12] bg-[#040a1a]/60 overflow-x-auto">

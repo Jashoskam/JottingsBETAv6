@@ -187,7 +187,11 @@ export function createWorkspaceSyncSocket(callbacks: {
 
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(`${proto}//${window.location.host}/ws/workspace-sync?${params.toString()}`);
+      const hosted = window.location.protocol === 'jottings:' ? await window.jottingDesktop?.getHostedApiOrigin?.() : null;
+      if (window.location.protocol === 'jottings:' && !hosted) { callbacks.onStatusChange?.('disconnected'); return; }
+      if (closed) return;
+      const wsOrigin = hosted ? hosted.replace(/^https:/, 'wss:') : `${proto}//${window.location.host}`;
+      const socket = new WebSocket(`${wsOrigin}/ws/workspace-sync?${params.toString()}`);
       ws = socket;
 
       socket.onopen = () => {

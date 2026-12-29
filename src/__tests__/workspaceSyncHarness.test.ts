@@ -210,7 +210,7 @@ describe('Bidirectional workspace.sync AI Harness Bridge (Claude Code + ChatGPT 
     const tokRes = await fetch(`${baseHttpUrl}/api/workspace/sync/tokens`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-test-user': userId },
-      body: JSON.stringify({ label: 'Bidirectional Harness', clientType: 'universal' }),
+      body: JSON.stringify({ label: 'Bidirectional Harness', clientType: 'universal', scopes: ['sync:read', 'sync:write'] }),
     });
     const { token: harnessToken } = (await tokRes.json()) as { token: string };
 

@@ -1,10 +1,17 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
+import { isPrivilegedSupabaseKey } from './src/server/productionRuntime';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), ['VITE_', 'NEXT_PUBLIC_']);
+  for (const [key, value] of Object.entries(env)) {
+    if (/SUPABASE/i.test(key) && (isPrivilegedSupabaseKey(value) || (/SECRET|SERVICE_ROLE/i.test(key) && value.trim()))) {
+      throw new Error(`Refusing to include a privileged Supabase key in the frontend: ${key}`);
+    }
+  }
   return {
     base: '/',
     envPrefix: ['VITE_', 'NEXT_PUBLIC_'],
@@ -12,7 +19,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: [
           'Logo.png',
           'favicon.svg',
@@ -57,13 +64,14 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
-          // Do not precache index.html or large raw PNGs; keep navigations network-fresh across Render deploys
-          globPatterns: ['manifest.webmanifest', 'pwa-*.png', 'apple-touch-icon.png', 'Logo.png'],
+          maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
+          // Versioned static app shell only; no cloud responses or private vaults.
+          globPatterns: ['index.html', 'assets/**/*.{js,css,woff,woff2,wasm}', 'manifest.webmanifest', 'pwa-*.png', 'apple-touch-icon.png', 'Logo.png'],
           cleanupOutdatedCaches: true,
-          skipWaiting: true,
-          clientsClaim: true,
-          navigateFallback: null,
+          skipWaiting: false,
+          clientsClaim: false,
+          navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/api(?:\/|$)/, /^\/sdk(?:\/|$)/, /^\/auth\/callback/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/.*/i,
@@ -95,7 +103,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),

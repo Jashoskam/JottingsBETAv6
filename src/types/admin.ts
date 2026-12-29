@@ -250,6 +250,7 @@ export interface CalendarHeatmapCell {
 }
 
 export interface AdminOverviewPayload {
+  launch?: Record<string, number>;
   kpis: {
     totalUsers: number;
     activeUsers24h: number;

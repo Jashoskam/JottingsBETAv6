@@ -1,8 +1,10 @@
+import { isHostedStudioOwner } from './productionRuntime';
+import { stateDirectory } from './stateDirectory';
 import express, { Express, Request, Response, NextFunction } from "express";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
-import rateLimit from "express-rate-limit";
+import { distributedRateLimit } from "./distributedRateLimit";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type {
   ContentBlock,
@@ -47,7 +49,7 @@ const VALID_COLLECTIONS = new Set<CmsCollection>(["blog", "research", "case-stud
 const VALID_STATUSES = new Set<CmsEntryStatus>(["draft", "published", "archived"]);
 const VALID_SCOPES = new Set<CmsApiScope>(["content:read", "blog:read", "research:read"]);
 
-const CMS_STORE_DIR = path.join(process.cwd(), ".jottinglabs-cms");
+const CMS_STORE_DIR = stateDirectory(".jottinglabs-cms");
 const CMS_STORE_FILE = path.join(CMS_STORE_DIR, "store.json");
 
 let memoryStore: CmsPersistedStore | null = null;
@@ -86,16 +88,8 @@ function buildPublicCatalogSnapshot(lastEvent?: PublicApiRealtimeEvent): PublicA
     },
     activeApiKeysCount: activeKeys.length,
     totalApiRequests,
-    // Strictly sanitized key metadata only — NEVER expose raw secrets or key hashes
-    latestKeys: activeKeys.slice(0, 6).map((k) => ({
-      id: k.id,
-      name: k.name,
-      maskedKey: `${k.keyPrefix}••••${k.lastFour}`,
-      scopes: k.scopes,
-      createdAt: k.createdAt,
-      isActive: k.isActive,
-      requestCount: k.requestCount || 0,
-    })),
+    // Public catalog must never expose credential metadata, even masked names or prefixes.
+    latestKeys: [],
     // Strictly published posts only — NEVER expose drafts or archived entries
     latestPosts: published.slice(0, 6).map((e) => ({
       id: e.id,
@@ -116,11 +110,11 @@ function buildPublicCatalogSnapshot(lastEvent?: PublicApiRealtimeEvent): PublicA
   };
 }
 
-function broadcastPublicCatalogEvent(type: PublicApiRealtimeEvent["type"], label: string): void {
+function broadcastPublicCatalogEvent(type: PublicApiRealtimeEvent["type"], _privateLabel: string): void {
   if (publicApiSseClients.size === 0) return;
   const event: PublicApiRealtimeEvent = {
     type,
-    label,
+    label: type === "api:request" ? "API activity updated" : type.startsWith("apikey:") ? "API credential inventory updated" : "Published content catalog updated",
     timestamp: new Date().toISOString(),
   };
   const payload = JSON.stringify(buildPublicCatalogSnapshot(event));
@@ -611,6 +605,9 @@ export function registerCmsRoutes(app: Express, options: RegisterCmsOptions): vo
         error: "Developer Pro preview required. CMS & API Console is currently restricted to developer accounts.",
       });
     }
+    if (!isHostedStudioOwner(req.authUser?.id)) {
+      return res.status(403).json({ error: "Hosted CMS is restricted to its designated workspace owner.", code: "STUDIO_OWNER_REQUIRED" });
+    }
     return next();
   };
 
@@ -940,11 +937,10 @@ export function registerCmsRoutes(app: Express, options: RegisterCmsOptions): vo
 
       const { name, scopes, allowedOrigins } = req.body || {};
       const cleanName = typeof name === "string" && name.trim() ? name.trim().slice(0, 80) : "External App Key";
-      const cleanScopes: CmsApiScope[] =
-        Array.isArray(scopes) && scopes.length > 0
-          ? (scopes.filter((s: any) => VALID_SCOPES.has(s)) as CmsApiScope[])
-          : ["content:read"];
-      const finalScopes: CmsApiScope[] = cleanScopes.length > 0 ? cleanScopes : ["content:read"];
+      if (scopes !== undefined && (!Array.isArray(scopes) || !scopes.length || scopes.some((scope: any) => !VALID_SCOPES.has(scope)))) {
+        return res.status(400).json({ error: "Choose valid API key scopes." });
+      }
+      const finalScopes: CmsApiScope[] = Array.isArray(scopes) ? Array.from(new Set(scopes as CmsApiScope[])) : ["content:read"];
       const cleanOrigins: string[] = Array.isArray(allowedOrigins)
         ? allowedOrigins
             .map((o: any) => String(o || "").trim().replace(/\/+$/, ""))
@@ -1024,7 +1020,7 @@ export function registerCmsRoutes(app: Express, options: RegisterCmsOptions): vo
 
   const v1Router = express.Router();
 
-  const v1RateLimiter = rateLimit({
+  const v1RateLimiter = distributedRateLimit("cmsRoutes:v1RateLimiter", {
     windowMs: 60 * 1000,
     max: 120,
     standardHeaders: true,
@@ -1047,7 +1043,7 @@ export function registerCmsRoutes(app: Express, options: RegisterCmsOptions): vo
     return next();
   });
 
-  const streamConnectLimiter = rateLimit({
+  const streamConnectLimiter = distributedRateLimit("cmsRoutes:streamConnectLimiter", {
     windowMs: 60 * 1000,
     max: 30,
     standardHeaders: true,

@@ -13,8 +13,8 @@ const TEMP_DRAFT_JOURNAL_KEY = 'jotting_temp_dirty_drafts_v1';
 const TEMP_REV_MAP_KEY = 'jotting_temp_revisions_v1';
 const TEMP_SYNCED_REV_KEY = 'jotting_temp_synced_revisions_v1';
 const IDB_NAME = 'jotting_temp_memory_v1';
-const IDB_VERSION = 1;
-const IDB_STORE_DRAFTS = 'doc_drafts';
+const IDB_VERSION = 2;
+const IDB_STORE_DRAFTS = 'owner_doc_drafts';
 const IDB_STORE_VAULT = 'vault_snapshot';
 
 export interface TempDocDraftRecord {
@@ -758,10 +758,34 @@ export function markDocRevisionSyncedToCloud(docId: string, syncedRev: number): 
   inMemorySyncedRevisionMap.set(docId, nextSynced);
   const latestLocal = inMemoryRevisionMap.get(docId) || 0;
   if (latestLocal <= nextSynced) {
+    const ownerUid = inMemoryDraftsMap.get(docId)?.ownerUid;
     inMemoryDraftsMap.delete(docId);
     pendingIdbDraftWrites.delete(docId);
-    void deleteTempDraftFromIndexedDB(docId);
+    if (ownerUid) void deleteTempDraftFromIndexedDB(ownerUid, docId).catch(() => {});
   }
+  scheduleTempDraftPersistence();
+}
+
+export async function discardLocalDraft(ownerUid: string, docId: string): Promise<void> {
+  ensureMapsLoaded();
+  const draft = inMemoryDraftsMap.get(docId);
+  if (!draft || draft.ownerUid === ownerUid) {
+    inMemoryDraftsMap.delete(docId);
+    pendingIdbDraftWrites.delete(docId);
+    inMemoryRevisionMap.delete(docId);
+    inMemorySyncedRevisionMap.delete(docId);
+    flushTempDraftPersistenceNow();
+  }
+  await deleteTempDraftFromIndexedDB(ownerUid, docId);
+}
+
+export function acknowledgeDraftCloudRevision(ownerUid: string, docId: string, baseRevision: number, revision: number): void {
+  ensureMapsLoaded();
+  const draft = inMemoryDraftsMap.get(docId);
+  if (!draft || draft.ownerUid !== ownerUid || (draft.doc.revision ?? 0) !== baseRevision) return;
+  const updated = { ...draft, doc: { ...draft.doc, revision } };
+  inMemoryDraftsMap.set(docId, updated);
+  pendingIdbDraftWrites.set(docId, updated);
   scheduleTempDraftPersistence();
 }
 
@@ -822,7 +846,7 @@ export function loadTempDocDrafts(ownerUid?: string): TempDocDraftRecord[] {
   const list: TempDocDraftRecord[] = [];
   inMemoryDraftsMap.forEach((rec) => {
     if (!rec || !rec.doc || !isValidPersistentDocId(rec.docId)) return;
-    if (ownerUid && rec.ownerUid && rec.ownerUid !== 'anon' && rec.ownerUid !== ownerUid) return;
+    if (ownerUid && rec.ownerUid !== ownerUid) return;
     list.push(rec);
   });
   return list;
@@ -849,7 +873,7 @@ export function clearAllTempMemoryState(): void {
       window.localStorage.removeItem(TEMP_SYNCED_REV_KEY);
     } catch {}
   }
-  void clearIndexedDBTempMemory();
+  // Durable drafts are owner-scoped recovery records; switching accounts must not erase them.
 }
 
 // ---------------------------------------------------------------------------
@@ -870,13 +894,29 @@ function openTempMemoryIDB(): Promise<IDBDatabase | null> {
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(IDB_STORE_DRAFTS)) {
-          db.createObjectStore(IDB_STORE_DRAFTS, { keyPath: 'docId' });
+          const next = db.createObjectStore(IDB_STORE_DRAFTS, { keyPath: ['ownerUid', 'docId'] });
+          // Preserve legacy drafts without assigning unowned records to another person.
+          if (db.objectStoreNames.contains('doc_drafts')) {
+            const cursor = req.transaction!.objectStore('doc_drafts').openCursor();
+            cursor.onsuccess = () => {
+              const item = cursor.result;
+              if (item) {
+                if (item.value?.ownerUid && item.value?.docId) next.put(item.value);
+                item.continue();
+              }
+            };
+          }
         }
         if (!db.objectStoreNames.contains(IDB_STORE_VAULT)) {
           db.createObjectStore(IDB_STORE_VAULT, { keyPath: 'ownerUid' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => { db.close(); idbPromise = null; };
+        resolve(db);
+      };
+      req.onblocked = () => resolve(null);
       req.onerror = () => resolve(null);
     } catch {
       resolve(null);
@@ -895,13 +935,16 @@ async function putTempDraftToIndexedDB(record: TempDocDraftRecord): Promise<void
   } catch {}
 }
 
-async function deleteTempDraftFromIndexedDB(docId: string): Promise<void> {
-  try {
-    const db = await openTempMemoryIDB();
-    if (!db) return;
+async function deleteTempDraftFromIndexedDB(ownerUid: string, docId: string): Promise<void> {
+  const db = await openTempMemoryIDB();
+  if (!db) return; // no durable draft store in this browser session
+  await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(IDB_STORE_DRAFTS, 'readwrite');
-    tx.objectStore(IDB_STORE_DRAFTS).delete(docId);
-  } catch {}
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Draft delete failed'));
+    tx.onabort = () => reject(tx.error || new Error('Draft delete aborted'));
+    tx.objectStore(IDB_STORE_DRAFTS).delete([ownerUid, docId]);
+  });
 }
 
 export async function saveVaultSnapshotToIndexedDB(
@@ -909,38 +952,38 @@ export async function saveVaultSnapshotToIndexedDB(
   docs: JotDocument[],
   options?: { skipValidation?: boolean }
 ): Promise<void> {
-  if (!ownerUid || !Array.isArray(docs) || docs.length === 0) return;
-  try {
-    const db = await openTempMemoryIDB();
-    if (!db) return;
-    const validDocs = options?.skipValidation
-      ? docs.filter((d): d is JotDocument => Boolean(d && d.id))
-      : docs
-          .map((d) => validateAndSanitizeDocument(d).value)
-          .filter((d): d is JotDocument => Boolean(d));
-    if (validDocs.length === 0) return;
-    const tx = db.transaction(IDB_STORE_VAULT, 'readwrite');
-    tx.objectStore(IDB_STORE_VAULT).put({
-      ownerUid,
-      updatedAtMs: Date.now(),
-      docs: validDocs,
-    });
-  } catch {}
+  if (!ownerUid || !Array.isArray(docs)) throw new Error('Invalid device vault snapshot');
+  const db = await openTempMemoryIDB();
+  if (!db) throw new Error('IndexedDB is unavailable');
+  const validDocs = options?.skipValidation
+    ? docs.filter((d): d is JotDocument => Boolean(d && d.id))
+    : docs.map((d) => validateAndSanitizeDocument(d).value)
+        .filter((d): d is JotDocument => Boolean(d));
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE_VAULT, 'readwrite', { durability: 'strict' });
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error('Device snapshot transaction aborted'));
+    tx.onerror = () => reject(tx.error || new Error('Device snapshot transaction failed'));
+    tx.objectStore(IDB_STORE_VAULT).put({ ownerUid, updatedAtMs: Date.now(), docs: validDocs });
+  });
 }
 
 export async function loadTempMemoryRecoveryFromIndexedDB(ownerUid: string): Promise<{
   vaultDocs: JotDocument[];
+  snapshotAt?: number;
   drafts: TempDocDraftRecord[];
 }> {
   try {
     const db = await openTempMemoryIDB();
     if (!db) return { vaultDocs: [], drafts: [] };
 
+    let snapshotAt: number | undefined;
     const vaultDocs: JotDocument[] = await new Promise((resolve) => {
       try {
         const tx = db.transaction(IDB_STORE_VAULT, 'readonly');
         const req = tx.objectStore(IDB_STORE_VAULT).get(ownerUid);
         req.onsuccess = () => {
+          snapshotAt = typeof req.result?.updatedAtMs === "number" ? req.result.updatedAtMs : undefined;
           const raw = req.result?.docs;
           if (!Array.isArray(raw)) {
             resolve([]);
@@ -968,7 +1011,7 @@ export async function loadTempMemoryRecoveryFromIndexedDB(ownerUid: string): Pro
               r &&
               isValidPersistentDocId(r.docId) &&
               r.doc &&
-              (!r.ownerUid || r.ownerUid === 'anon' || r.ownerUid === ownerUid)
+              r.ownerUid === ownerUid
           );
           resolve(filtered);
         };
@@ -978,18 +1021,9 @@ export async function loadTempMemoryRecoveryFromIndexedDB(ownerUid: string): Pro
       }
     });
 
-    return { vaultDocs, drafts };
+    return { vaultDocs, drafts, snapshotAt };
   } catch {
     return { vaultDocs: [], drafts: [] };
   }
 }
 
-async function clearIndexedDBTempMemory(): Promise<void> {
-  try {
-    const db = await openTempMemoryIDB();
-    if (!db) return;
-    const tx = db.transaction([IDB_STORE_DRAFTS, IDB_STORE_VAULT], 'readwrite');
-    tx.objectStore(IDB_STORE_DRAFTS).clear();
-    tx.objectStore(IDB_STORE_VAULT).clear();
-  } catch {}
-}

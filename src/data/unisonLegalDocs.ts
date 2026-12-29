@@ -568,7 +568,7 @@ export const UNISON_LEGAL_DOCUMENTS: LegalDocumentDefinition[] = [
         table: {
           headers: ['Tier Name', 'Monthly Fee (Incl. GST / VAT)', 'Document & Storage Entitlement', 'Export & Governance Features'],
           rows: [
-            ['Free', '₹0 / month', 'Up to 5 documents/month, 5 MB storage limit, 1 workspace (unlimited local folder .md)', 'Open Markdown + [[wikilinks]], Graph View, CSV/JSON usage export'],
+            ['Free', '₹0 / month', 'Device-only documents and workspaces (subject to available local capacity); no cloud storage', 'Open Markdown + [[wikilinks]], Graph View, CSV/JSON usage export'],
             ['Pro', '₹799 / month (incl. 18% GST / regional VAT)', 'Unlimited documents, 15 MB storage limit, personal vaults', 'AI synthesis, multi-language sandboxed execution, Markdown/PDF/DOCX exports'],
             ['Team', '₹1,599 / month (incl. 18% GST / regional VAT)', 'Unlimited documents, 30 MB storage limit, up to 5 seats', 'Owner/Admin/Editor/Viewer RBAC, Supabase Realtime sync, team audit reports'],
           ],
@@ -578,7 +578,7 @@ export const UNISON_LEGAL_DOCUMENTS: LegalDocumentDefinition[] = [
         id: 'ps-cancellation',
         heading: '15.2 Upgrades, Downgrades, 14-Day Refund & Cancellation Rights',
         paragraphs: [
-          'Users may switch between Free, Pro (₹799/month incl. GST/VAT), and Team (₹1,599/month incl. GST/VAT) tiers at any time within Workspace Profile Settings. Downgrading to the Free tier preserves read and export access to all previously authored documents while enforcing the 5-document and 5 MB storage threshold on newly created cloud documents.',
+          'Users may switch between Free, Pro (₹799/month incl. GST/VAT), and Team (₹1,599/month incl. GST/VAT) tiers at any time within Workspace Profile Settings. The Free tier stores workspace content on the user’s device and has no cloud storage allocation. Before downgrading, export a local backup of cloud content. Legacy cloud data is not automatically deleted by a plan change; arrange an authorized export or deletion through the account data controls.',
           `Clear Cancellation Rights: ${COMPANY_DETAILS.cancellationNotice} To request a statutory 14-day cooling-off refund or billing invoice adjustment, contact ${COMPANY_DETAILS.supportEmail} with your account email or invoice reference.`,
         ],
       },

@@ -4,12 +4,15 @@ import {
   getDocLocalRevision,
   getPendingDirtyDocIds,
   loadTempDocDrafts,
+  loadTempMemoryRecoveryFromIndexedDB,
+  flushTempDraftPersistenceNow,
   resolveSafeNonRegressiveDocumentMerge,
   saveVaultSnapshotToIndexedDB,
   validateAndSanitizeDocument,
 } from './dataIntegrity';
 
 const OFFLINE_KEY = 'jottings_local_documents';
+const MIRROR_TIME_KEY = 'jottings_local_documents_saved_at';
 const OFFLINE_WORKSPACES_KEY = 'jottings_local_workspaces';
 const OFFLINE_VERSIONS_KEY = 'jottings_local_versions';
 const OFFLINE_MINDMAPS_KEY = 'jottings_local_mindmaps';
@@ -27,6 +30,10 @@ const VAULT_OWNER_KEY = 'jottings_vault_owner_uid_v1';
 
 const ALL_USER_VAULT_STATIC_KEYS = [
   OFFLINE_KEY,
+  MIRROR_TIME_KEY,
+  'jotting_temp_dirty_drafts_v1',
+  'jotting_temp_revisions_v1',
+  'jotting_temp_synced_revisions_v1',
   OFFLINE_WORKSPACES_KEY,
   OFFLINE_VERSIONS_KEY,
   OFFLINE_MINDMAPS_KEY,
@@ -64,67 +71,155 @@ export function getActiveVaultCacheOwner(): string | null {
   }
 }
 
-export function clearUserVaultLocalStorage(options?: { preserveOwnerKey?: boolean }): void {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    for (const k of ALL_USER_VAULT_STATIC_KEYS) {
-      window.localStorage.removeItem(k);
-    }
-    if (!options?.preserveOwnerKey) {
-      window.localStorage.removeItem(VAULT_OWNER_KEY);
-    }
-    const prefixKeys: string[] = [];
-    for (let i = 0; i < window.localStorage.length; i++) {
-      const key = window.localStorage.key(i);
-      if (
-        key &&
-        (key.startsWith('unison_workspace_chat_') ||
-          key.startsWith('unison_user_') ||
-          key.startsWith('jot_realtime_workspace_tree') ||
-          key.startsWith('jot_sync_cursor_v1_'))
-      ) {
-        prefixKeys.push(key);
-      }
-    }
-    for (const k of prefixKeys) {
-      window.localStorage.removeItem(k);
-    }
-    clearAllTempMemoryState();
-    notifyOfflineQueueChanged([]);
-  } catch (err) {
-    console.warn('Failed to clear user vault localStorage:', err);
+// The active localStorage mirror is disposable; each owner's actual browser
+// vault is archived in IndexedDB before switching users or signing out.
+// Never clear a vault if the archive transaction fails.
+const LOCAL_ARCHIVE_DB = 'jottings-device-vaults-v1';
+const AUX_STORE = 'collections';
+const auxCache = new Map<string, string>();
+const auxFailures = new Set<string>();
+let auxQueue: Promise<void> = Promise.resolve();
+let auxSequence = 0;
+const auxTimePrefix = 'jottings_collection_saved_at:';
+let vaultSwitchQueue: Promise<void> = Promise.resolve();
+let hydratedOwner: string | null = null;
+let recoveredVaultDocs: { owner: string; docs: JotDocument[] } | null = null;
+function acceptRecoveredSnapshot(owner: string, recovered: Awaited<ReturnType<typeof loadTempMemoryRecoveryFromIndexedDB>>) {
+  if (recovered.snapshotAt !== undefined && recovered.snapshotAt >= Number(localStorage.getItem(MIRROR_TIME_KEY) || 0)) {
+    recoveredVaultDocs = { owner, docs: recovered.vaultDocs };
   }
 }
-
-export function setActiveVaultCacheOwner(userId: string | null): { switchedOwner: boolean } {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) {
-      return { switchedOwner: false };
-    }
-    const nextUid = userId ? String(userId).trim() : '';
-    const previousUid = window.localStorage.getItem(VAULT_OWNER_KEY);
-
-    if (!nextUid) {
-      clearUserVaultLocalStorage();
-      return { switchedOwner: Boolean(previousUid) };
-    }
-
-    // Check if there was cached data from a different user (or an unowned legacy session)
-    const hasLegacyDocs = Boolean(window.localStorage.getItem(OFFLINE_KEY));
-    const hasLegacyWs = Boolean(window.localStorage.getItem(OFFLINE_WORKSPACES_KEY));
-    const switchedOwner =
-      (Boolean(previousUid) && previousUid !== nextUid) ||
-      (!previousUid && (hasLegacyDocs || hasLegacyWs));
-
-    if (switchedOwner) {
-      clearUserVaultLocalStorage({ preserveOwnerKey: true });
-    }
-
-    window.localStorage.setItem(VAULT_OWNER_KEY, nextUid);
-    return { switchedOwner };
-  } catch {
-    return { switchedOwner: false };
+async function archiveDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(LOCAL_ARCHIVE_DB, 2);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains('vaults')) req.result.createObjectStore('vaults');
+      if (!req.result.objectStoreNames.contains(AUX_STORE)) {
+        const store = req.result.createObjectStore(AUX_STORE, { keyPath: ['owner', 'key'] });
+        store.createIndex('owner', 'owner');
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Device vault unavailable'));
+    req.onblocked = () => reject(new Error('Device vault is blocked by another tab'));
+  });
+}
+function vaultKeys(): string[] {
+  const result = new Set(ALL_USER_VAULT_STATIC_KEYS);
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key && (key.startsWith('unison_workspace_chat_') || key.startsWith('unison_user_') ||
+      key.startsWith('jot_realtime_workspace_tree') || key.startsWith('jot_sync_cursor_v1_') || key.startsWith(auxTimePrefix))) result.add(key);
   }
+  return [...result];
+}
+const excludedArchiveKeys = new Set(['current_unison_user','unison_id','jottinglabs_supabase_oauth_result','unison_pending_legal_consent_v1']);
+async function writeArchive(owner: string, values: Record<string, string>): Promise<void> {
+  const db = await archiveDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('vaults', 'readwrite');
+      tx.objectStore('vaults').put(values, owner);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('Device vault backup failed'));
+    });
+  } finally { db.close(); }
+}
+async function readArchive(owner: string): Promise<Record<string, string> | undefined> {
+  const db = await archiveDb();
+  try {
+    return await new Promise<Record<string, string> | undefined>((resolve, reject) => {
+      const req = db.transaction('vaults', 'readonly').objectStore('vaults').get(owner);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  } finally { db.close(); }
+}
+async function hydrateAux(owner: string): Promise<void> {
+  auxCache.clear();
+  const db = await archiveDb();
+  try {
+    const records = await new Promise<Array<{owner: string; key: string; value: string; savedAt: number}>>((resolve, reject) => {
+      const req = db.transaction(AUX_STORE, 'readonly').objectStore(AUX_STORE).index('owner').getAll(owner);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    for (const record of records) {
+      const mirrorTime = Number(localStorage.getItem(auxTimePrefix + record.key) || 0);
+      if (record.savedAt >= mirrorTime) auxCache.set(record.key, record.value);
+    }
+  } finally { db.close(); }
+}
+
+async function archiveAndClearActiveVault(preserveOwnerKey = false) {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  flushTempDraftPersistenceNow();
+  flushDocsLocalMirrorNow();
+  await waitForLocalVaultCommit();
+  await auxQueue;
+  if (auxFailures.size) throw new Error("Device collection save incomplete; export before switching accounts.");
+  const previousSnapshot = snapshotSequence;
+  const previousAux = auxSequence;
+  const keys = vaultKeys();
+  const owner = getActiveVaultCacheOwner() || 'legacy-unowned-vault';
+  const values: Record<string, string> = {};
+  for (const key of keys) {
+    const value = localStorage.getItem(key);
+    if (value !== null && !excludedArchiveKeys.has(key)) values[key] = value;
+  }
+  if (Object.keys(values).length > 0 && (getActiveVaultCacheOwner() || values[OFFLINE_KEY] || values[OFFLINE_WORKSPACES_KEY])) {
+    await writeArchive(owner, values);
+  }
+  if (previousSnapshot !== snapshotSequence || previousAux !== auxSequence) throw new Error("Vault changed during account switch. Retry after saving.");
+  for (const key of keys) localStorage.removeItem(key);
+  if (!preserveOwnerKey) localStorage.removeItem(VAULT_OWNER_KEY);
+  clearAllTempMemoryState();
+  recoveredVaultDocs = null;
+  hydratedOwner = null;
+  auxCache.clear();
+  notifyOfflineQueueChanged([]);
+}
+function serializeVaultSwitch<T>(run: () => Promise<T>): Promise<T> {
+  const task = vaultSwitchQueue.then(run, run);
+  vaultSwitchQueue = task.then(() => undefined, () => undefined);
+  return task;
+}
+export function clearUserVaultLocalStorage(options?: { preserveOwnerKey?: boolean }): Promise<void> {
+  return serializeVaultSwitch(() => archiveAndClearActiveVault(options?.preserveOwnerKey));
+}
+export function setActiveVaultCacheOwner(userId: string | null): Promise<{ switchedOwner: boolean }> {
+  return serializeVaultSwitch(async () => {
+    if (typeof window === 'undefined' || !window.localStorage) return { switchedOwner: false };
+    const nextUid = userId?.trim() || '';
+    const previousUid = getActiveVaultCacheOwner();
+    if (!nextUid) { await archiveAndClearActiveVault(); return { switchedOwner: Boolean(previousUid) }; }
+    if (previousUid === nextUid) {
+      if (hydratedOwner === nextUid) return { switchedOwner: false };
+      const recovered = await loadTempMemoryRecoveryFromIndexedDB(nextUid);
+      acceptRecoveredSnapshot(nextUid, recovered);
+      await hydrateAux(nextUid);
+      hydratedOwner = nextUid;
+      return { switchedOwner: true };
+    }
+    const values = await readArchive(nextUid);
+    await archiveAndClearActiveVault();
+    // Keep the archive intact if restoration exceeds localStorage quota.
+    try {
+      if (values) for (const [key, value] of Object.entries(values)) {
+        if (!excludedArchiveKeys.has(key)) localStorage.setItem(key, value);
+      }
+      localStorage.setItem(VAULT_OWNER_KEY, nextUid);
+      const recovered = await loadTempMemoryRecoveryFromIndexedDB(nextUid);
+      acceptRecoveredSnapshot(nextUid, recovered);
+      await hydrateAux(nextUid);
+      hydratedOwner = nextUid;
+    } catch (error) {
+      for (const key of vaultKeys()) localStorage.removeItem(key);
+      throw error;
+    }
+    return { switchedOwner: true };
+  });
 }
 
 export function getRealtimeTreeStorageKey(userId?: string | null): string {
@@ -294,7 +389,7 @@ function notifyOfflineQueueChanged(actions: OfflineAction[]): void {
 function readJsonLocal<T>(key: string, fallback: T): T {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      const raw = window.localStorage.getItem(key);
+      const raw = auxCache.get(key) ?? window.localStorage.getItem(key);
       if (raw) return JSON.parse(raw) as T;
     }
   } catch (err) {}
@@ -303,12 +398,43 @@ function readJsonLocal<T>(key: string, fallback: T): T {
 
 function writeJsonLocal(key: string, value: any): boolean {
   try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(key, JSON.stringify(value));
-      return true;
-    }
-  } catch (err) {}
-  return false;
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    const owner = getActiveVaultCacheOwner();
+    const serialized = JSON.stringify(value);
+    const savedAt = Date.now();
+    // Keep a synchronous mirror for consumers and an owner-scoped durable copy for large collections.
+    let mirrored = false;
+    try {
+      localStorage.setItem(key, serialized);
+      mirrored = true;
+      try { localStorage.setItem(auxTimePrefix + key, String(savedAt)); } catch {}
+    } catch {}
+    if (!owner) return mirrored;
+    auxCache.set(key, serialized);
+    auxSequence++;
+    auxQueue = auxQueue.then(async () => {
+      let committed = false;
+      try {
+        const db = await archiveDb();
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(AUX_STORE, 'readwrite');
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('Collection write interrupted'));
+            tx.objectStore(AUX_STORE).put({ owner, key, value: serialized, savedAt });
+          });
+          committed = true;
+        } finally { db.close(); }
+      } catch {}
+      if (committed || mirrored) auxFailures.delete(key);
+      else {
+        auxFailures.add(key);
+        window.dispatchEvent(new CustomEvent(LOCAL_VAULT_SAVE_EVENT, { detail: { ok: false, ownerUid: owner } }));
+      }
+    });
+    return true; // accepted in memory, committed asynchronously
+  } catch { return false; }
 }
 
 export const getCommentsFromLocalStorage = (): NoteComment[] => readJsonLocal<NoteComment[]>(OFFLINE_COMMENTS_KEY, []);
@@ -326,26 +452,10 @@ export const saveAttachmentsToLocalStorage = (attachments: Attachment[]): boolea
 export const getSelectedSourcesFromLocalStorage = (): string[] => readJsonLocal<string[]>(OFFLINE_SELECTED_SOURCES_KEY, []);
 export const saveSelectedSourcesToLocalStorage = (ids: string[]): boolean => writeJsonLocal(OFFLINE_SELECTED_SOURCES_KEY, ids);
 
-export const getQuickLinksFromLocalStorage = (): QuickLink[] | null => {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const raw = window.localStorage.getItem(OFFLINE_QUICK_LINKS_KEY);
-      if (raw) return JSON.parse(raw) as QuickLink[];
-    }
-  } catch {}
-  return null;
-};
+export const getQuickLinksFromLocalStorage = (): QuickLink[] | null => readJsonLocal<QuickLink[] | null>(OFFLINE_QUICK_LINKS_KEY, null);
 export const saveQuickLinksToLocalStorage = (links: QuickLink[]): boolean => writeJsonLocal(OFFLINE_QUICK_LINKS_KEY, links);
 
-export const getFlashcardsFromLocalStorage = (): Flashcard[] | null => {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const raw = window.localStorage.getItem(OFFLINE_FLASHCARDS_KEY);
-      if (raw) return JSON.parse(raw) as Flashcard[];
-    }
-  } catch {}
-  return null;
-};
+export const getFlashcardsFromLocalStorage = (): Flashcard[] | null => readJsonLocal<Flashcard[] | null>(OFFLINE_FLASHCARDS_KEY, null);
 export const saveFlashcardsToLocalStorage = (cards: Flashcard[]): boolean => writeJsonLocal(OFFLINE_FLASHCARDS_KEY, cards);
 
 export const getCustomPluginsFromLocalStorage = (): any[] => readJsonLocal<any[]>(OFFLINE_PLUGINS_KEY, []);
@@ -375,61 +485,22 @@ function cancelPendingLocalMirrorSchedule() {
   }
 }
 
+export const LOCAL_VAULT_SAVE_EVENT = 'jottings:local-vault-save';
+let latestVaultCommit: Promise<boolean> = Promise.resolve(true);
+let snapshotSequence = 0;
+
+// The full previous mirror remains intact if a quota-constrained write fails.
 function writeDocsMirrorToLocalStorageNow(sanitizedDocs: JotDocument[]): boolean {
-  if (typeof window === 'undefined' || !window.localStorage) return false;
   try {
     window.localStorage.setItem(OFFLINE_KEY, JSON.stringify(sanitizedDocs));
+    try { window.localStorage.setItem(MIRROR_TIME_KEY, String(Date.now())); } catch {}
     return true;
-  } catch (quotaErr) {
-    // QuotaExceeded fallback: strip huge inline data URIs ONLY in the localStorage fallback
-    // while keeping full fidelity payloads safely stored in IndexedDB & Supabase.
-    const stripHugeDataUris = (val?: string) => {
-      if (typeof val !== 'string' || val.length <= 16384 || !val.includes('data:')) return val;
-      return val.replace(/data:[^)\s"']{16384,}/g, '');
-    };
-    const slimDocs = sanitizedDocs.map((doc) => ({
-      ...doc,
-      blocks: doc.blocks.map((blk) => ({
-        ...blk,
-        imageUrl:
-          typeof blk.imageUrl === 'string' && blk.imageUrl.startsWith('data:') && blk.imageUrl.length > 16384
-            ? ''
-            : blk.imageUrl,
-        content: stripHugeDataUris(blk.content) || '',
-        freehandData:
-          typeof blk.freehandData === 'string' && blk.freehandData.length > 32768
-            ? undefined
-            : blk.freehandData,
-        diagramCode:
-          typeof blk.diagramCode === 'string' && blk.diagramCode.length > 32768
-            ? undefined
-            : blk.diagramCode,
-        questionItems: Array.isArray(blk.questionItems)
-          ? blk.questionItems.map((qi) => ({
-              ...qi,
-              question: stripHugeDataUris(qi.question) || '',
-              answer: stripHugeDataUris(qi.answer) || '',
-            }))
-          : blk.questionItems,
-      })),
-    }));
-    try {
-      window.localStorage.setItem(OFFLINE_KEY, JSON.stringify(slimDocs));
-      console.warn('localStorage quota reached; stored full payload in IndexedDB and slim index in localStorage.');
-      return true;
-    } catch {
-      try {
-        const recentSlimDocs = [...slimDocs]
-          .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime())
-          .slice(0, Math.max(1, Math.min(8, slimDocs.length)));
-        window.localStorage.setItem(OFFLINE_KEY, JSON.stringify(recentSlimDocs));
-        return true;
-      } catch {
-        console.warn('Failed to save documents to localStorage (IndexedDB mirror still active):', quotaErr);
-      }
-    }
-  }
-  return false;
+  } catch { return false; }
+}
+
+export async function waitForLocalVaultCommit(): Promise<void> {
+  await auxQueue;
+  if (auxFailures.size || !(await latestVaultCommit)) throw new Error('Device vault could not be saved. Export your notes before leaving.');
 }
 
 export function flushDocsLocalMirrorNow(): void {
@@ -463,9 +534,24 @@ export function saveDocsToLocalStorage(docs: JotDocument[], options?: { immediat
     }
 
     const ownerUid = getActiveVaultCacheOwner() || 'anon';
-    if (sanitizedDocs.length > 0) {
-      void saveVaultSnapshotToIndexedDB(ownerUid, sanitizedDocs, { skipValidation: true });
-    }
+    const sequence = ++snapshotSequence;
+    recoveredVaultDocs = { owner: ownerUid, docs: sanitizedDocs };
+    // Serialize transactions so an older snapshot cannot finish after a newer one.
+    const commit = latestVaultCommit.then(async () => {
+      try {
+        await saveVaultSnapshotToIndexedDB(ownerUid, sanitizedDocs, { skipValidation: true });
+        return true;
+      } catch {
+        // A complete synchronous mirror is a valid fallback; never strip content.
+        return getActiveVaultCacheOwner() === ownerUid && writeDocsMirrorToLocalStorageNow(sanitizedDocs);
+      }
+    });
+    latestVaultCommit = commit;
+    void commit.then((ok) => {
+      if (sequence === snapshotSequence && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(LOCAL_VAULT_SAVE_EVENT, { detail: { ok, ownerUid } }));
+      }
+    });
 
     if (typeof window !== 'undefined' && window.localStorage) {
       if (!localMirrorUnloadBound) {
@@ -533,6 +619,11 @@ export function getDocsFromLocalStorage(): JotDocument[] {
     console.warn('Failed to load documents from localStorage:', err);
   }
 
+  if (recoveredVaultDocs && recoveredVaultDocs.owner === ownerUid) {
+    validatedById.clear();
+    for (const doc of recoveredVaultDocs.docs) validatedById.set(doc.id, doc);
+  }
+
   // Overlay any uncommitted temporary dirty drafts (higher localRev or newer updatedAt always wins)
   try {
     const tempDrafts = loadTempDocDrafts(ownerUid);
@@ -561,96 +652,42 @@ export function getDocsFromLocalStorage(): JotDocument[] {
  * Saves workspaces to localStorage
  */
 export function saveWorkspacesToLocalStorage(workspaces: Workspace[]): boolean {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(OFFLINE_WORKSPACES_KEY, JSON.stringify(workspaces));
-      return true;
-    }
-  } catch (err) {
-    console.warn('Failed to save workspaces to localStorage:', err);
-  }
-  return false;
+  return writeJsonLocal(OFFLINE_WORKSPACES_KEY, workspaces);
 }
 
 /**
  * Retrieves workspaces from localStorage
  */
 export function getWorkspacesFromLocalStorage(): Workspace[] {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const data = window.localStorage.getItem(OFFLINE_WORKSPACES_KEY);
-      if (data) {
-        return JSON.parse(data) as Workspace[];
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to read workspaces from localStorage:', err);
-  }
-  return [];
+  return readJsonLocal<Workspace[]>(OFFLINE_WORKSPACES_KEY, []);
 }
 
 /**
  * Saves document versions to localStorage
  */
 export function saveVersionsToLocalStorage(versions: any[]): boolean {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(OFFLINE_VERSIONS_KEY, JSON.stringify(versions));
-      return true;
-    }
-  } catch (err) {
-    console.warn('Failed to save versions to localStorage:', err);
-  }
-  return false;
+  return writeJsonLocal(OFFLINE_VERSIONS_KEY, versions);
 }
 
 /**
  * Retrieves document versions from localStorage
  */
 export function getVersionsFromLocalStorage(): any[] {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const data = window.localStorage.getItem(OFFLINE_VERSIONS_KEY);
-      if (data) {
-        return JSON.parse(data);
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to read versions from localStorage:', err);
-  }
-  return [];
+  return readJsonLocal<any[]>(OFFLINE_VERSIONS_KEY, []);
 }
 
 /**
  * Saves mindmaps to localStorage
  */
 export function saveMindmapsToLocalStorage(mindmaps: any[]): boolean {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(OFFLINE_MINDMAPS_KEY, JSON.stringify(mindmaps));
-      return true;
-    }
-  } catch (err) {
-    console.warn('Failed to save mindmaps to localStorage:', err);
-  }
-  return false;
+  return writeJsonLocal(OFFLINE_MINDMAPS_KEY, mindmaps);
 }
 
 /**
  * Retrieves mindmaps from localStorage
  */
 export function getMindmapsFromLocalStorage(): any[] {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const data = window.localStorage.getItem(OFFLINE_MINDMAPS_KEY);
-      if (data) {
-        return JSON.parse(data);
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to read mindmaps from localStorage:', err);
-  }
-  return [];
+  return readJsonLocal<any[]>(OFFLINE_MINDMAPS_KEY, []);
 }
 
 export function getOfflineActionDomainAndKey(
@@ -723,7 +760,7 @@ export function isValidOfflineAction(
 export function enqueueOfflineAction(action: Omit<OfflineAction, 'id' | 'timestamp'>): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    if (!isValidOfflineAction(action)) return;
+    if (!isValidOfflineAction(action) || action.userId !== getActiveVaultCacheOwner()) return;
     const queue = getOfflineQueue();
     const incomingTarget = getOfflineActionDomainAndKey(action);
     const newAction: OfflineAction = {
@@ -736,14 +773,14 @@ export function enqueueOfflineAction(action: Omit<OfflineAction, 'id' | 'timesta
 
     const filteredQueue = queue.filter((q) => {
       const existingTarget = getOfflineActionDomainAndKey(q);
-      if (incomingTarget.key && existingTarget.domain === incomingTarget.domain && existingTarget.key === incomingTarget.key) {
+      if (q.userId === action.userId && incomingTarget.key && existingTarget.domain === incomingTarget.domain && existingTarget.key === incomingTarget.key) {
         return false;
       }
       return true;
     });
     filteredQueue.push(newAction);
 
-    window.localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(filteredQueue));
+    writeJsonLocal(OFFLINE_QUEUE_KEY, filteredQueue);
     notifyOfflineQueueChanged(filteredQueue);
   } catch (err) {
     console.warn('Failed to enqueue offline action:', err);
@@ -754,11 +791,7 @@ export function setOfflineQueue(actions: OfflineAction[]): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       const normalized = Array.isArray(actions) ? actions.filter((a) => isValidOfflineAction(a)) : [];
-      if (normalized.length === 0) {
-        window.localStorage.removeItem(OFFLINE_QUEUE_KEY);
-      } else {
-        window.localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(normalized));
-      }
+      writeJsonLocal(OFFLINE_QUEUE_KEY, normalized);
       notifyOfflineQueueChanged(normalized);
     }
   } catch (err) {
@@ -794,7 +827,7 @@ export function removeOfflineActionsByTargets(
 export function getOfflineQueue(): OfflineAction[] {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      const data = window.localStorage.getItem(OFFLINE_QUEUE_KEY);
+      const data = auxCache.get(OFFLINE_QUEUE_KEY) ?? window.localStorage.getItem(OFFLINE_QUEUE_KEY);
       if (data) {
         const parsed = JSON.parse(data);
         if (Array.isArray(parsed)) {
@@ -814,7 +847,7 @@ export function getOfflineQueue(): OfflineAction[] {
 export function clearOfflineQueue(): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.removeItem(OFFLINE_QUEUE_KEY);
+      writeJsonLocal(OFFLINE_QUEUE_KEY, []);
       notifyOfflineQueueChanged([]);
     }
   } catch (err) {

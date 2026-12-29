@@ -35,6 +35,7 @@ export interface JottingDesktopBridge {
   platform: 'darwin' | 'win32' | 'linux' | string;
   arch: string;
   appVersion: string;
+  getHostedApiOrigin?: () => Promise<string | null>;
   pickVaultDirectory: () => Promise<{ canceled: boolean; directoryPath?: string; directoryName?: string }>;
   getSavedVaultDirectory: () => Promise<{ directoryPath: string; directoryName: string } | null>;
   clearSavedVaultDirectory: () => Promise<void>;

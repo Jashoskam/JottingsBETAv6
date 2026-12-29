@@ -49,3 +49,17 @@ services:
       - key: PRO_GRANTED_EMAILS
         sync: false
 
+      - key: CODE_RUNNER_SANDBOX_URL
+        sync: false
+      - key: CODE_RUNNER_SANDBOX_TOKEN
+        sync: false
+      # For a durable production deployment, mount a persistent disk at /app/state
+      # on a plan supporting disks. The free service's local filesystem is ephemeral.
+      - key: JOTTINGS_DURABLE_STATE
+        value: "false"
+      - key: JOTTINGS_STATE_DIR
+        value: /app/state
+      - key: STUDIO_OWNER_USER_ID
+        sync: false
+      - key: WORKSPACE_SYNC_SECRET
+        sync: false

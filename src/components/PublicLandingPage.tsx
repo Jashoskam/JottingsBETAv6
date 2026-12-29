@@ -55,6 +55,7 @@ import heroDiagonalAuroraBg from '../assets/images/hero_diagonal_aurora_bg_17950
 
 interface PublicLandingPageProps {
   onGetStarted: (mode: 'login' | 'signup', tierHint?: 'free' | 'pro' | 'team') => void;
+  onGuest: () => void;
   onExploreLive?: () => void;
   onNavigatePath?: (path: string) => void;
 }
@@ -173,6 +174,7 @@ const PROVABLE_CLAIMS = [
 ] as const;
 
 export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
+  onGuest,
   onGetStarted,
   onExploreLive,
   onNavigatePath,
@@ -296,7 +298,7 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#030714] text-slate-900 dark:text-slate-100 font-sans selection:bg-sky-500/80 selection:text-white relative overflow-x-hidden transition-colors duration-200">
       {/* GPU-Friendly Bluish Atmospheric Backdrop (pure feathered radial gradients — zero heavy blur filter jank) */}
-      <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden contain-strict" aria-hidden="true">
+      <div className="hidden md:block fixed inset-0 pointer-events-none z-0 overflow-hidden contain-strict" aria-hidden="true">
         {/* Soft Blue-Tinted Hero Aurora Texture (Dark Mode only so Light Mode remains bright & crisp) */}
         {!isLight && (
           <div className="absolute -inset-x-10 -top-16 h-[860px] transform-gpu">
@@ -390,11 +392,11 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
       />
 
       <div id="top" className="sr-only" aria-hidden="true" />
-      <main id="main-content" tabIndex={-1} className="relative z-10 pt-[60px]">
+      <main id="main-content" tabIndex={-1} className="relative z-10 pt-[calc(60px+env(safe-area-inset-top))]">
         {/* Hero Section */}
         <section
           ref={heroSectionRef}
-          className="relative max-w-[1140px] mx-auto px-6 sm:px-10 lg:px-12 pt-10 pb-16 lg:pt-14 lg:pb-24"
+          className="relative max-w-[1140px] mx-auto px-4 sm:px-10 lg:px-12 pt-6 md:pt-10 pb-10 md:pb-16 lg:pt-14 lg:pb-24"
         >
           <motion.div
             initial={rm ? false : { opacity: 0, y: 12 }}
@@ -420,12 +422,12 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
               initial={rm ? false : { opacity: 0, y: 18 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.55, delay: 0.06, ease: EASE_OUT_EXPO }}
-              className="lg:col-span-7 space-y-7"
+              className="min-w-0 lg:col-span-7 space-y-5 md:space-y-7"
             >
               <h1
                 className="font-semibold tracking-tight text-slate-950 dark:text-white leading-[1.12]"
                 style={{
-                  fontSize: 'clamp(2.45rem, 4.9vw, 4.3rem)',
+                  fontSize: 'clamp(min(2.45rem, 10vw), 4.9vw, 4.3rem)',
                   textWrap: 'balance',
                 }}
                 aria-label="Turn AI Responses into Living Knowledge"
@@ -446,18 +448,18 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
                 </span>
               </h1>
 
-              <div ref={heroCtaRowRef} className="flex flex-wrap items-center gap-3">
+              <div ref={heroCtaRowRef} className="flex flex-wrap items-center gap-3 max-sm:[&>button]:w-full max-sm:[&>button]:justify-center max-sm:[&>button]:px-2 max-sm:[&>button]:whitespace-normal">
                 <motion.button
                   ref={heroCtaBtnRef}
                   type="button"
                   whileHover={rm ? undefined : { y: -2, scale: 1.01 }}
                   whileTap={rm ? undefined : { scale: 0.98 }}
-                  onClick={() => onGetStarted('signup', 'free')}
+                  onClick={onGuest}
                   data-keep-light-btn="true"
                   className="min-h-[46px] px-6 py-2.5 bg-slate-900 dark:bg-white hover:bg-slate-800 dark:hover:bg-sky-50 text-white dark:text-slate-950 text-sm font-semibold rounded-full inline-flex items-center gap-2 transition-all shadow-[0_12px_30px_rgba(15,23,42,0.18)] dark:shadow-[0_12px_34px_rgba(56,189,248,0.28)] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <FolderOpen className="w-4 h-4" />
-                  <span>Start Free Workspace — No Card Needed</span>
+                  <span>Open local workspace · No signup</span>
                   <ArrowRight className="w-4 h-4" />
                 </motion.button>
                 <button
@@ -467,6 +469,9 @@ export const PublicLandingPage: React.FC<PublicLandingPageProps> = ({
                 >
                   <span>Sign In to Workspace</span>
                 </button>
+                <a href="/labs" className="inline-flex items-center min-h-11 text-sm underline underline-offset-4">Open JottingLabs</a>
+                <a href="/tools/markdown" className="inline-flex items-center min-h-11 text-sm underline underline-offset-4">Free tools</a>
+                <p className="w-full text-xs opacity-75">Guest notes stay in this browser. Export a backup before clearing site data.</p>
                 {/* UNDER PRODUCTION (HIDDEN): Explore Live CTA gated by LIVE_PUBLISHING_ENABLED */}
                 {LIVE_PUBLISHING_ENABLED && onExploreLive && (
                   <button

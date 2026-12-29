@@ -1,0 +1,10 @@
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { apiOrigin } = require('../electron/app-origin.cjs');
+if (fs.existsSync('.env') && typeof process.loadEnvFile === 'function') process.loadEnvFile('.env');
+const raw = (process.env.JOTTINGS_DESKTOP_API_ORIGIN || process.env.APP_URL || '').trim();
+const origin = raw ? apiOrigin(raw) : null;
+if (raw && !origin) throw new Error('Desktop API origin must be an HTTPS origin without credentials, path or query');
+fs.writeFileSync(new URL('../electron/desktop-config.json', import.meta.url), JSON.stringify({ apiOrigin: origin }) + '\n');
+console.log(origin ? 'Desktop hosted API configured.' : 'Desktop local-only build (no hosted API origin).');

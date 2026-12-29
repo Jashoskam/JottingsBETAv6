@@ -1,3 +1,4 @@
+import { stateDirectory } from './stateDirectory';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,7 +17,7 @@ import {
   createShowcaseBoardPreset,
 } from '../lib/studioShowcaseData';
 
-const STORE_DIR = path.join(process.cwd(), '.jottinglabs-agent');
+const STORE_DIR = stateDirectory('.jottinglabs-agent');
 const STORE_FILE = path.join(STORE_DIR, 'studio-store.json');
 
 interface StudioPersistedStore {
@@ -136,7 +137,7 @@ let cachedStore: StudioPersistedStore | null = null;
 function loadStore(): StudioPersistedStore {
   if (cachedStore) return cachedStore;
   try {
-    fs.mkdirSync(STORE_DIR, { recursive: true });
+    fs.mkdirSync(STORE_DIR, { recursive: true, mode: 0o700 });
     if (fs.existsSync(STORE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
       if (parsed && Array.isArray(parsed.projects)) {
@@ -179,8 +180,10 @@ function loadStore(): StudioPersistedStore {
 function saveStore(store: StudioPersistedStore): void {
   cachedStore = store;
   try {
-    fs.mkdirSync(STORE_DIR, { recursive: true });
-    fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), 'utf8');
+    fs.mkdirSync(STORE_DIR, { recursive: true, mode: 0o700 });
+    const temp = STORE_FILE + '.tmp';
+    fs.writeFileSync(temp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(temp, STORE_FILE);
   } catch {
     // ignore disk errors
   }
