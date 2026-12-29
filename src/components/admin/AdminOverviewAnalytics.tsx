@@ -392,6 +392,16 @@ export const AdminOverviewView: React.FC<AdminOverviewViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {data.launch && <section className="rounded-xl border p-4">
+        <h3 className="font-semibold">Beta activity since server start</h3>
+        <p className="text-xs opacity-70">Opt-in event counts. Repeat actions count separately.</p>
+        <dl className="mt-4 grid grid-cols-2 md:grid-cols-3 gap-3">
+          {Object.entries(data.launch).map(([key,value]) => <div key={key}>
+            <dt className="text-xs capitalize">{key.replaceAll('_',' ')}</dt>
+            <dd className="text-xl font-semibold">{value}</dd>
+          </div>)}
+        </dl>
+      </section>}
       {/* Operational Alerts Strip (only when actionable) */}
       {(runtime.maintenanceEnabled || !runtime.supabaseAdminConnected || egressPct >= 75) && (
         <div className="border border-amber-300 dark:border-amber-500/35 bg-amber-50 dark:bg-amber-950/20 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
