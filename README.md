@@ -121,3 +121,21 @@ The following features are **intentionally hidden from both the website UI and l
   - [ ] Flip `LIVE_PUBLISHING_ENABLED = true` in `src/utils/featureFlags.ts` and `LIVE_PUBLISHING_UNDER_PRODUCTION_ENABLED = true` in `server.ts` once QA passes.
 
 
+
+## Production deployment (hardening update)
+
+- Use the checked-in Bun lockfile: `bun install --frozen-lockfile`, then `npm run verify`.
+- `npm run build` creates a public `dist/` and a private `build/server.cjs`. `npm start` starts the compiled API.
+- Hosted code execution requires a separate authenticated HTTPS sandbox worker. Without it, the service returns an explicit unavailable response. Unsupported languages are never simulated as successful runs.
+- Configure `JOTTINGS_STATE_DIR` on a persistent writable disk before using server-managed profiles, CMS, Canvas, or Studio state with real users. The free Render filesystem is not durable. See **PRODUCTION_READINESS.md** for the release checklist.
+
+### Phase 5 release candidate (staging first)
+See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the current test evidence and remaining launch gates. After the baseline schema, apply migrations in `supabase/migrations/` in chronological order (001–005) on staging before production. The new client intentionally will not downgrade to non-CAS note writes on an older database.
+
+On free Render, keep `JOTTINGS_DURABLE_STATE=false` (default); file-backed hosted services return unavailable rather than losing persisted data on restart. Use a persistent filesystem only with a verified mount and backups. Redis is not required for one process.
+
+Before packaging Electron, set `JOTTINGS_DESKTOP_API_ORIGIN` to the public HTTPS hosted API origin (or omit it for a local-only installer). The package scripts generate a public endpoint config, never a secret. The stable desktop storage origin is new: export any vault from the previous desktop app and verify it in the new app before uninstalling or clearing old browser data. Google OAuth on the packaged desktop is not available until its native callback flow is configured.
+
+Paid plans are invite-only pending a real payment provider. Free workspace data stays on the device; guest mode does not need a server account.
+
+**Updated release instructions.** Use Bun 1.5.0 and apply migrations 001–006 in order on staging. Optional Razorpay subscription setup and outstanding live validation are documented in the Phase 5 verification update in PRODUCTION_READINESS.md. The earlier invite-only statement applies when payment credentials are absent.

@@ -28,3 +28,21 @@ Every integration in JottingLabs reports its real runtime status (`available`, `
 | **Illustrator / After Effects / Premiere Pro / DaVinci Resolve** | `adapters/creative/*` ExtendScript & Python | Requires native desktop application + Local Bridge (`app_control`) |
 | **Notion / Linear / Slack / GitHub / Google Drive / Vercel / Frame.io / Are.na** | Official OAuth / API tokens / HTTPS or stdio MCP | Connects via MCP Manager or scoped OAuth; never scrapes cookies |
 | **Computer-Use Fallback** | `bridge/computerUse.ts` (`screencapture`, `osascript`, UIA, `wmctrl`) | Requires Local Bridge `app_control` toggle + OS accessibility/screen-recording consent |
+
+## Production execution policy (hardening update)
+
+- Hosted C/C++/Python/JavaScript execution is delegated to an authenticated HTTPS worker only; configure `CODE_RUNNER_SANDBOX_URL` and `CODE_RUNNER_SANDBOX_TOKEN`. Worker isolation must be independently verified.
+- Hosted interactive terminal requests use batch execution with pre-supplied stdin, not live shell input. Unsupported languages return an explicit error.
+- Local CLI and loopback inference are not run on the production web host; use the user's local runtime. Blender Python host telemetry is disabled in production.
+- An API key marked configured is not a connectivity verification.
+
+### Hosted workspace management
+The current file-backed Studio and CMS consoles are single-owner in production. Configure the verified developer's Supabase UUID as `STUDIO_OWNER_USER_ID`; other developer accounts are denied. Public content delivery and ordinary authenticated note workspaces remain separate. Full multi-tenant Studio and CMS persistence require migration and isolation tests.
+
+### Phase 3 (source implementation, live integration pending)
+- Redis distributed endpoint/IP/account rate limiting: implemented via Redis REST, requires hosting secrets.
+- Paid cloud storage/free device-only: protected entitlement and RLS migration; free guest mode remains account-free.
+- Usage query aggregation, comment batch reconciliation, in-flight request deduplication: implemented.
+- Device vault archival on account switch: implemented, browser integration verification pending.
+
+**Phase 4 decision:** Redis is optional for a single web process. Use the default in-memory rate limiters and keep the database aggregation/batching work; distributed counters become relevant if/when multiple replicas are deployed. See the Phase 4 correction audit in PRODUCTION_READINESS.md for the prioritized local durability and cloud correctness gaps.

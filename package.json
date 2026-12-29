@@ -7,18 +7,23 @@
     "node": ">=22.0.0"
   },
   "scripts": {
+    "mobile:android": "bash mobile/android/build.sh",
+    "mobile:ios": "bash mobile/ios/build.sh",
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist/server.cjs",
-    "start": "node dist/server.cjs",
-    "clean": "rm -rf dist server.js",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --outfile=build/server.cjs",
+    "start": "node build/server.cjs",
+    "clean": "rm -rf dist build server.js",
     "bridge:start": "tsx bridge/localBridgeServer.ts",
     "lint": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run src/",
     "setup:runner": "tsx scripts/setup-runner-env.ts",
     "desktop:dev": "JOTTINGLABS_DEV_URL=http://localhost:3000 npx electron electron/main.cjs",
-    "desktop:pack:mac": "npm run build && npx electron-builder --config electron-builder.yml --mac",
-    "desktop:pack:win": "npm run build && npx electron-builder --config electron-builder.yml --win",
-    "desktop:pack:all": "npm run build && npx electron-builder --config electron-builder.yml --mac --win"
+    "desktop:pack:mac": "node scripts/configure-desktop.mjs && npm run build && npx electron-builder --config electron-builder.yml --mac",
+    "desktop:pack:win": "node scripts/configure-desktop.mjs && npm run build && npx electron-builder --config electron-builder.yml --win",
+    "desktop:pack:all": "node scripts/configure-desktop.mjs && npm run build && npx electron-builder --config electron-builder.yml --mac --win",
+    "check:production": "node --experimental-strip-types --test scripts/production-runtime.test.mjs",
+    "verify": "npm run lint && npm test && npm run check:production && npm run build",
+    "preflight:production": "node --experimental-strip-types scripts/deployment-preflight.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
