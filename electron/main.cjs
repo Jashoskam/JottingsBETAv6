@@ -1,10 +1,15 @@
-const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, protocol } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
-const http = require('node:http');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const { isInside, resolveSafeVaultPath, resolveAuthorizedVault } = require('./vault-security.cjs');
+
+const { APP_ORIGIN, frameOrigin, apiOrigin, staticFile } = require('./app-origin.cjs');
+protocol.registerSchemesAsPrivileged([{ scheme: 'jottings', privileges: {
+  standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true
+} }]);
 
 const SIDECAR_DIR = '.jottinglabs';
 const MIME_TYPES = {
@@ -23,8 +28,8 @@ const MIME_TYPES = {
   '.webmanifest': 'application/manifest+json',
 };
 
+let trustedOrigin = null;
 let mainWindow = null;
-let staticServer = null;
 let activeVaultWatcher = null;
 let activeWatchedPath = null;
 let watcherDebounceTimer = null;
@@ -86,54 +91,69 @@ async function saveVaultConfig(directoryPath) {
  * Strictly canonicalizes and confines a relative path inside the chosen vault root.
  * Prevents path traversal (e.g. "../../etc/passwd" or absolute paths).
  */
-function resolveSafeVaultPath(vaultRoot, relativePath) {
-  if (!vaultRoot || typeof vaultRoot !== 'string') {
-    throw new Error('Invalid vault root directory.');
-  }
-  if (!relativePath || typeof relativePath !== 'string' || path.isAbsolute(relativePath)) {
-    throw new Error('Relative path required inside vault directory.');
-  }
-  const normalizedRoot = path.resolve(vaultRoot);
-  const resolved = path.resolve(normalizedRoot, relativePath);
-  if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path.sep)) {
-    throw new Error('Path traversal attempt blocked.');
-  }
-  return resolved;
+async function authorizedRoot(requestedRoot) {
+  const saved = await readVaultConfig();
+  return resolveAuthorizedVault(saved?.directoryPath, requestedRoot);
 }
 
-/**
- * Serves the production Vite dist/ folder on an ephemeral localhost port
- * so SPA routing, service workers, and relative asset paths work identically offline.
- */
-async function startEmbeddedStaticServer(distDir) {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer(async (req, res) => {
+function registerVaultHandler(channel, fn) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    if (!trustedOrigin || event.sender !== mainWindow?.webContents ||
+        event.senderFrame !== event.sender.mainFrame ||
+        frameOrigin(event.senderFrame.url) !== trustedOrigin) {
+      throw new Error('Untrusted vault IPC sender.');
+    }
+    return fn(event, ...args);
+  });
+}
+
+// Stable browser storage origin independent of process restarts.
+function configuredApiOrigin() {
+  let packaged = null;
+  try { packaged = JSON.parse(fsSync.readFileSync(path.join(__dirname, "desktop-config.json"), "utf8")).apiOrigin; } catch {}
+  return apiOrigin(process.env.JOTTINGS_DESKTOP_API_ORIGIN || packaged);
+}
+
+function registerAppProtocol() {
+  const dist = path.join(__dirname, '..', 'dist');
+  const remote = configuredApiOrigin();
+  const jsonError = (status, message) => new Response(JSON.stringify({ error: message }), {
+    status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+  });
+  protocol.handle('jottings', async request => {
+    if (frameOrigin(request.url) !== APP_ORIGIN) return jsonError(403, 'Forbidden');
+    const url = new URL(request.url);
+    if (/^\/api(?:\/|$)/.test(url.pathname)) {
+      if (!remote) return jsonError(503, 'Desktop hosted API is not configured. Local vault remains available.');
+      if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return jsonError(405, 'Method not allowed');
       try {
-        const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
-        const safeRel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
-        let targetFile = path.resolve(distDir, safeRel);
-        if (!targetFile.startsWith(path.resolve(distDir))) {
-          res.writeHead(403);
-          res.end('Forbidden');
-          return;
+        const headers = new Headers();
+        for (const key of ['accept', 'content-type', 'authorization', 'x-client-info']) {
+          const value = request.headers.get(key);
+          if (value) headers.set(key, value);
         }
-        if (!fsSync.existsSync(targetFile) || fsSync.statSync(targetFile).isDirectory()) {
-          targetFile = path.join(distDir, 'index.html');
+        const upstream = await fetch(remote + url.pathname + url.search, {
+          method: request.method, headers, redirect: 'error',
+          ...(request.body ? { body: request.body, duplex: 'half' } : {}),
+          signal: request.signal,
+        });
+        const type = upstream.headers.get('content-type') || '';
+        // Never execute remote HTML/JS in the privileged local app origin.
+        if (!/^(application\/(json|problem\+json|octet-stream|pdf|zip)|text\/(plain|event-stream)|image\/(png|jpeg|webp)|audio\/)/i.test(type) && upstream.status !== 204) {
+          return jsonError(502, 'Unexpected hosted API response');
         }
-        const ext = path.extname(targetFile).toLowerCase();
-        const data = await fs.readFile(targetFile);
-        res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-        res.end(data);
-      } catch {
-        res.writeHead(404);
-        res.end('Not Found');
-      }
-    });
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
-    });
+        const responseHeaders = { 'Content-Type': type || 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+        return new Response(request.method === 'HEAD' || upstream.status === 204 ? null : upstream.body, { status: upstream.status, headers: responseHeaders });
+      } catch { return jsonError(503, 'Hosted API unavailable'); }
+    }
+    if (!['GET', 'HEAD'].includes(request.method)) return jsonError(405, 'Method not allowed');
+    try {
+      const target = await staticFile(dist, url.pathname, request.mode === 'navigate' || (request.headers.get('accept') || '').includes('text/html'));
+      if (!target) return jsonError(404, 'Not found');
+      return new Response(request.method === 'HEAD' ? null : await fs.readFile(target), {
+        headers: { 'Content-Type': MIME_TYPES[path.extname(target).toLowerCase()] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff' }
+      });
+    } catch { return jsonError(404, 'Not found'); }
   });
 }
 
@@ -141,11 +161,12 @@ async function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
-    minWidth: 1024,
-    minHeight: 680,
+    minWidth: 760,
+    minHeight: 520,
     backgroundColor: '#020617',
     title: 'JottingLabs Workspace',
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    // Native window controls and a draggable title bar stay outside editor tabs.
+    titleBarStyle: 'default',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -153,6 +174,11 @@ async function createWindow() {
       sandbox: true,
       webSecurity: true,
     },
+  });
+
+  mainWindow.on('closed', () => {
+    stopVaultWatcher();
+    mainWindow = null;
   });
 
   // Open external http/https links in the user's default OS browser
@@ -163,20 +189,28 @@ async function createWindow() {
     return { action: 'deny' };
   });
 
-  const devUrl = process.env.JOTTINGLABS_DEV_URL;
-  if (devUrl) {
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    try {
+      if (frameOrigin(url) === trustedOrigin) return;
+      event.preventDefault();
+      if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+    } catch { event.preventDefault(); }
+  });
+  const devUrl = !app.isPackaged ? process.env.JOTTINGLABS_DEV_URL : undefined;
+  if (devUrl && /^http:\/\/(localhost|127\.0\.0\.1):[0-9]+(?:\/|$)/.test(devUrl)) {
+    trustedOrigin = frameOrigin(devUrl);
     await mainWindow.loadURL(devUrl);
   } else {
-    const distDir = path.join(__dirname, '..', 'dist');
-    const started = await startEmbeddedStaticServer(distDir);
-    staticServer = started.server;
-    await mainWindow.loadURL(started.url);
+    trustedOrigin = APP_ORIGIN;
+    await mainWindow.loadURL(APP_ORIGIN + '/');
   }
 }
 
 // ---------- Secure Local Vault IPC Handlers ----------
 
-ipcMain.handle('jotting:pick-vault', async () => {
+registerVaultHandler('jotting:hosted-api-origin', async () => configuredApiOrigin());
+
+registerVaultHandler('jotting:pick-vault', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Choose JottingLabs Local Vault Folder',
     properties: ['openDirectory', 'createDirectory'],
@@ -184,7 +218,8 @@ ipcMain.handle('jotting:pick-vault', async () => {
   if (result.canceled || !result.filePaths?.[0]) {
     return { canceled: true };
   }
-  const directoryPath = path.resolve(result.filePaths[0]);
+  const directoryPath = fsSync.realpathSync(result.filePaths[0]);
+  stopVaultWatcher();
   await saveVaultConfig(directoryPath);
   return {
     canceled: false,
@@ -193,18 +228,18 @@ ipcMain.handle('jotting:pick-vault', async () => {
   };
 });
 
-ipcMain.handle('jotting:get-saved-vault', async () => {
+registerVaultHandler('jotting:get-saved-vault', async () => {
   return await readVaultConfig();
 });
 
-ipcMain.handle('jotting:clear-saved-vault', async () => {
+registerVaultHandler('jotting:clear-saved-vault', async () => {
   stopVaultWatcher();
   await saveVaultConfig(null);
 });
 
-ipcMain.handle('jotting:read-vault', async (_ev, directoryPath) => {
+registerVaultHandler('jotting:read-vault', async (_ev, directoryPath) => {
   try {
-    const root = path.resolve(directoryPath);
+    const root = await authorizedRoot(directoryPath);
     let vaultJson = null;
     const markdownFiles = [];
     const metaFiles = [];
@@ -255,9 +290,9 @@ ipcMain.handle('jotting:read-vault', async (_ev, directoryPath) => {
   }
 });
 
-ipcMain.handle('jotting:read-file', async (_ev, directoryPath, relativePath) => {
+registerVaultHandler('jotting:read-file', async (_ev, directoryPath, relativePath) => {
   try {
-    const target = resolveSafeVaultPath(directoryPath, relativePath);
+    const target = resolveSafeVaultPath(await authorizedRoot(directoryPath), relativePath);
     const stat = await fs.stat(target);
     if (!stat.isFile()) {
       return { ok: false, error: 'Target path is not a file.' };
@@ -269,10 +304,10 @@ ipcMain.handle('jotting:read-file', async (_ev, directoryPath, relativePath) => 
   }
 });
 
-ipcMain.handle('jotting:write-file', async (_ev, directoryPath, relativePath, content) => {
+registerVaultHandler('jotting:write-file', async (_ev, directoryPath, relativePath, content) => {
   let tmpPath = null;
   try {
-    const target = resolveSafeVaultPath(directoryPath, relativePath);
+    const target = resolveSafeVaultPath(await authorizedRoot(directoryPath), relativePath);
     const parentDir = path.dirname(target);
     await fs.mkdir(parentDir, { recursive: true });
     const text = String(content ?? '');
@@ -295,9 +330,9 @@ ipcMain.handle('jotting:write-file', async (_ev, directoryPath, relativePath, co
   }
 });
 
-ipcMain.handle('jotting:delete-file', async (_ev, directoryPath, relativePath) => {
+registerVaultHandler('jotting:delete-file', async (_ev, directoryPath, relativePath) => {
   try {
-    const target = resolveSafeVaultPath(directoryPath, relativePath);
+    const target = resolveSafeVaultPath(await authorizedRoot(directoryPath), relativePath);
     lastInternalWriteAt = Date.now();
     await fs.rm(target, { force: true });
     lastInternalWriteAt = Date.now();
@@ -307,10 +342,11 @@ ipcMain.handle('jotting:delete-file', async (_ev, directoryPath, relativePath) =
   }
 });
 
-ipcMain.handle('jotting:move-file', async (_ev, directoryPath, fromRel, toRel) => {
+registerVaultHandler('jotting:move-file', async (_ev, directoryPath, fromRel, toRel) => {
   try {
-    const src = resolveSafeVaultPath(directoryPath, fromRel);
-    const dst = resolveSafeVaultPath(directoryPath, toRel);
+    const root = await authorizedRoot(directoryPath);
+    const src = resolveSafeVaultPath(root, fromRel);
+    const dst = resolveSafeVaultPath(root, toRel);
     await fs.mkdir(path.dirname(dst), { recursive: true });
     lastInternalWriteAt = Date.now();
     await fs.rename(src, dst);
@@ -321,14 +357,14 @@ ipcMain.handle('jotting:move-file', async (_ev, directoryPath, fromRel, toRel) =
   }
 });
 
-ipcMain.handle('jotting:get-system-stats', async (_ev, directoryPath) => {
+registerVaultHandler('jotting:get-system-stats', async (_ev, directoryPath) => {
   try {
     const mem = process.memoryUsage();
     const directoryFiles = [];
     let directoryTotalBytes = 0;
 
     if (directoryPath && typeof directoryPath === 'string' && fsSync.existsSync(directoryPath)) {
-      const root = path.resolve(directoryPath);
+      const root = await authorizedRoot(directoryPath);
       async function walkStats(currentDir, prefix, depth) {
         if (depth > 4 || directoryFiles.length >= 400) return;
         const entries = await fs.readdir(currentDir, { withFileTypes: true });
@@ -390,12 +426,12 @@ ipcMain.handle('jotting:get-system-stats', async (_ev, directoryPath) => {
   }
 });
 
-ipcMain.handle('jotting:watch-vault', async (_ev, directoryPath) => {
+registerVaultHandler('jotting:watch-vault', async (_ev, directoryPath) => {
   try {
     if (!directoryPath || !fsSync.existsSync(directoryPath)) {
       return { ok: false, error: 'Vault directory does not exist.' };
     }
-    const resolvedRoot = path.resolve(directoryPath);
+    const resolvedRoot = await authorizedRoot(directoryPath);
     if (activeWatchedPath === resolvedRoot && activeVaultWatcher) {
       return { ok: true };
     }
@@ -443,28 +479,36 @@ ipcMain.handle('jotting:watch-vault', async (_ev, directoryPath) => {
   }
 });
 
-ipcMain.handle('jotting:unwatch-vault', async () => {
+registerVaultHandler('jotting:unwatch-vault', async () => {
   stopVaultWatcher();
 });
 
-ipcMain.handle('jotting:reveal-vault', async (_ev, directoryPath) => {
+registerVaultHandler('jotting:reveal-vault', async (_ev, directoryPath) => {
   if (directoryPath && fsSync.existsSync(directoryPath)) {
-    await shell.openPath(path.resolve(directoryPath));
+    await shell.openPath(await authorizedRoot(directoryPath));
   }
 });
 
 app.whenReady().then(() => {
-  createWindow();
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-  });
+  registerAppProtocol();
+  const showWorkspace = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      return;
+    }
+    createWindow().catch(error => {
+      console.error('Unable to open workspace', error);
+      dialog.showErrorBox('Unable to open Jottings', 'The workspace could not load. Reopen the app or reinstall the bundle. Your vault files are unchanged.');
+      mainWindow?.destroy();
+    });
+  };
+  showWorkspace();
+  app.on('activate', showWorkspace);
 });
 
 app.on('window-all-closed', () => {
   stopVaultWatcher();
-  if (staticServer) {
-    staticServer.close();
-    staticServer = null;
-  }
   if (process.platform !== 'darwin') app.quit();
 });
