@@ -1,3 +1,6 @@
+import { SyncConflict } from './components/SyncConflict';
+import { CLOUD_DOCUMENT_REVISION_EVENT } from './lib/supabase';
+import { waitForLocalVaultCommit, LOCAL_VAULT_SAVE_EVENT } from './utils/offlineStorage';
 import React, { useState, useEffect, useRef, useCallback, Suspense } from 'react';
 import * as Y from 'yjs';
 import { AnimatePresence, motion } from 'motion/react';
@@ -91,7 +94,7 @@ const LivePublicViewer = React.lazy(() =>
 );
 import { COMPANY_DETAILS } from './lib/companyInfo';
 import { applyPageMeta, ROUTE_META_MAP } from './utils/seoManager';
-import { trackAnalyticsPageView } from './lib/analytics';
+import { trackAnalyticsEvent, trackAnalyticsPageView } from './lib/analytics';
 import type { ProfileModalTab } from './components/UserProfileModal';
 import type { PublicViewerRoute } from './components/LivePublicViewer';
 import {
@@ -151,6 +154,8 @@ import {
   CLIENT_INSTANCE_ID,
   isRecentLocalDocWrite,
   isAuthenticatedSyncUser,
+  canUseCloudStorage,
+  getServerAuthCapabilities,
   mapRowToJotDocument,
   mapRowToWorkspace,
   mapRowToNoteComment,
@@ -249,6 +254,7 @@ import {
   getActiveVaultCacheOwner,
   getRealtimeTreeStorageKey,
   saveWorkspacesToLocalStorage,
+  getWorkspacesFromLocalStorage,
   OFFLINE_QUEUE_CHANGED_EVENT,
   removeOfflineActionsByTargets,
 } from './utils/offlineStorage';
@@ -370,7 +376,7 @@ function WorkspaceApp({
   }, []);
 
   const [user, setUser] = useState<UnisonUser | null>(cachedBootUser);
-  // Mandatory login: disable anonymous guest workspace bypass so every user has an authenticated profile
+  // Enable guest rendering only after the device vault owner has been restored.
   const [isLocalGuestMode, setIsLocalGuestMode] = useState<boolean>(false);
   const isLocalGuestModeRef = useRef<boolean>(false);
   isLocalGuestModeRef.current = isLocalGuestMode;
@@ -612,6 +618,9 @@ function WorkspaceApp({
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
   const [syncStatus, setSyncStatus] = useState<'saving' | 'saved' | 'idle' | 'offline' | 'error'>('idle');
+  const [conflicts, setConflicts] = useState<string[]>([]);
+  const [reviewConflict, setReviewConflict] = useState(false);
+  useEffect(() => { setConflicts([]); setReviewConflict(false); }, [user?.id]);
   const [syncErrorDetail, setSyncErrorDetail] = useState<string | null>(null);
   const [supabaseConfigIssue, setSupabaseConfigIssue] = useState<string | null>(
     () => getSupabaseConfigIssue()?.message || null
@@ -662,25 +671,26 @@ function WorkspaceApp({
   // Dual-Mode Storage Gate:
   // - Pro / Team / Developer (signed in) -> Supabase Cloud Database
   // - Free (guest or signed-in Free)     -> Local Desktop Folder / Browser Vault (never writes to Supabase DB)
-  const isProCloudMode = Boolean(
-    user &&
-      !isLocalGuestMode &&
-      (userPlan === 'pro' ||
-        userPlan === 'team' ||
-        userPlan === 'developer' ||
-        isProGrantedAccount(user.email) ||
-        isDeveloperAccount(user.email))
-  );
+  const isProCloudMode = Boolean(user && !isLocalGuestMode && userPlan !== 'free' && canUseCloudStorage(user.id));
   const syncUserId = isProCloudMode ? resolveSyncUserId(user?.id) : '';
+  const startCheckout = async (tier: 'pro' | 'team') => {
+    try {
+      const response = await fetch('/api/billing/checkout', { method:'POST', headers: { 'Content-Type':'application/json', ...await getSupabaseAuthHeaders() }, body: JSON.stringify({tier}) });
+      const result = await response.json();
+      if (!response.ok) { setToastMessage(result.error || 'Checkout unavailable.'); return; }
+      const url = new URL(result.url);
+      if (url.protocol !== 'https:' || !['rzp.io','razorpay.com','pages.razorpay.com'].includes(url.hostname)) throw new Error();
+      if (window.jottingDesktop) window.open(url.href,'_blank','noopener');
+      else window.location.assign(url.href);
+    } catch { setToastMessage('Unable to open verified checkout.'); }
+  };
   const [isPlanModalOpen, setIsPlanModalOpen] = useState(false);
   const [isOnboardingPlanOpen, setIsOnboardingPlanOpen] = useState(false);
 
   const handleSelectPlan = (plan: PlanTier) => {
     const previousPlan = userPlan;
-    const canHoldPaidTier =
-      plan === 'free' ||
-      isDeveloperAccount(user?.email) ||
-      (plan === 'pro' && isProGrantedAccount(user?.email));
+    const caps = getServerAuthCapabilities();
+    const canHoldPaidTier = plan === 'free' || (caps.userId === user?.id && caps.cloudPlan === plan);
     const effectivePlan = canHoldPaidTier ? plan : 'free';
     setUserPlan(effectivePlan);
     if (user?.id) {
@@ -700,31 +710,14 @@ function WorkspaceApp({
 
   useEffect(() => {
     const syncTierFromCapabilities = () => {
-      if (!user?.email) return;
-      if (isDeveloperAccount(user.email)) {
-        if (userPlan !== 'developer') {
-          setUserPlan('developer');
-          try {
-            localStorage.setItem('jot_user_plan', 'developer');
-            localStorage.setItem('jot_plan_onboarded', 'true');
-          } catch {}
-          setIsOnboardingPlanOpen(false);
-        }
-        return;
+      if (!user?.id) return;
+      const caps = getServerAuthCapabilities();
+      const verifiedPlan = caps.userId === user.id ? caps.cloudPlan : 'free';
+      if (userPlan !== verifiedPlan) {
+        setUserPlan(verifiedPlan);
+        try { localStorage.setItem('jot_user_plan', verifiedPlan); } catch {}
       }
-      if (isProGrantedAccount(user.email) && userPlan === 'free') {
-        setUserPlan('pro');
-        try {
-          localStorage.setItem('jot_user_plan', 'pro');
-          localStorage.setItem('jot_plan_onboarded', 'true');
-        } catch {}
-        setIsOnboardingPlanOpen(false);
-      } else if (userPlan === 'developer') {
-        setUserPlan('free');
-        try {
-          localStorage.setItem('jot_user_plan', 'free');
-        } catch {}
-      }
+      if (verifiedPlan !== 'free') setIsOnboardingPlanOpen(false);
     };
     syncTierFromCapabilities();
     if (typeof window === 'undefined') return;
@@ -1207,7 +1200,7 @@ function WorkspaceApp({
     setToastMessage(`Renamed workspace to "${trimmed}"`);
     window.setTimeout(() => setToastMessage(null), 2400);
 
-    if (isAuthenticatedSyncUser(syncUserId)) {
+    if (canUseCloudStorage(syncUserId)) {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         enqueueOfflineAction({
           type: 'SAVE_WORKSPACE',
@@ -1571,6 +1564,10 @@ function WorkspaceApp({
 
     const handleSyncIssue = (e: Event) => {
       const detail = (e as CustomEvent<CloudSyncIssue | null>).detail ?? null;
+      if (detail?.kind === 'conflict' && detail.documentId && detail.ownerId === syncUserId) {
+        const id = detail.documentId;
+        setConflicts(list => list.includes(id) ? list : [...list, id]);
+      }
       setSyncErrorDetail(detail?.message || null);
       if (detail?.kind === 'invalid_config') {
         setSupabaseConfigIssue(detail.message);
@@ -1602,7 +1599,7 @@ function WorkspaceApp({
 
   // Background auto-flush with exponential backoff whenever online & queued changes remain
   useEffect(() => {
-    if (!user || !isAuthenticatedSyncUser(syncUserId)) return;
+    if (!user || !canUseCloudStorage(syncUserId)) return;
     if (isOffline || !checkIsOnline()) return;
     if (reconciledUserRef.current !== syncUserId) return;
     if (offlineQueueLength <= 0) {
@@ -1658,8 +1655,11 @@ function WorkspaceApp({
     if (localSaveTimerRef.current) {
       clearTimeout(localSaveTimerRef.current);
     }
-    const persistLocalNow = () => {
+    const persistLocalNow = async () => {
+      const owner = getActiveVaultCacheOwner();
       saveDocsToLocalStorage(latestDocumentsRef.current);
+      try { await waitForLocalVaultCommit(); } catch { return; }
+      if (getActiveVaultCacheOwner() !== owner) return;
       if (!isProCloudMode && localVaultPermission !== 'granted') {
         const savedAt = new Date().toISOString();
         const currentBinding = getPersistedVaultBinding();
@@ -2056,7 +2056,7 @@ function WorkspaceApp({
   const harnessPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    if (!user?.id) {
+    if (!isProCloudMode || !user?.id) {
       setHarnessSyncStatus('disconnected');
       return;
     }
@@ -2145,10 +2145,10 @@ function WorkspaceApp({
       workspaceSyncSocketRef.current = null;
       handle.close();
     };
-  }, [user?.id]);
+  }, [user?.id, isProCloudMode]);
 
   useEffect(() => {
-    if (!user?.id && !isLocalGuestMode) return;
+    if (!isProCloudMode) return;
     if (isApplyingRemoteHarnessRef.current) return;
 
     if (harnessPushTimerRef.current) {
@@ -2173,7 +2173,7 @@ function WorkspaceApp({
         harnessPushTimerRef.current = null;
       }
     };
-  }, [documents, workspaces, currentDocId, user?.id, isLocalGuestMode]);
+  }, [documents, workspaces, currentDocId, user?.id, isProCloudMode]);
 
   // Live external filesystem watcher (Electron native fs.watch)
   useEffect(() => {
@@ -2207,9 +2207,11 @@ function WorkspaceApp({
   }, [isProCloudMode, localVaultPermission, localVaultDriver, localVaultDirPath, user?.id, isLocalGuestMode]);
 
   const handleEnterLocalGuestMode = async () => {
+    const ownerChange = await setActiveVaultCacheOwner('local-guest-vault');
     setLocalGuestModeEnabled(true);
     setIsLocalGuestMode(true);
-    setActiveVaultCacheOwner('local-guest-vault');
+    trackAnalyticsEvent('guest_open');
+    if (ownerChange.switchedOwner) hydrateDeviceVault();
     setIsAuthLoading(false);
 
     // Ensure at least one starter welcome note exists if the local vault is brand new
@@ -2267,9 +2269,7 @@ function WorkspaceApp({
       await hydrateFromConnectedLocalFolder();
     } else {
       setStorageActivity('browser-autosave', inspected.binding.lastActivity);
-      if (inspected.permission === 'unconfigured') {
-        setIsLocalVaultModalOpen(true);
-      }
+      // Browser storage is sufficient for guests. Folder linking is optional.
     }
   };
 
@@ -2464,6 +2464,7 @@ function WorkspaceApp({
       // Always flush localStorage first so nothing is ever lost
       saveWorkspacesToLocalStorage(workspacesRef.current);
       saveDocsToLocalStorage(latestDocumentsRef.current, { immediate: true });
+      await waitForLocalVaultCommit();
 
       // If connected to a real disk folder, also pull any newly added external .md files before dumping new notes
       let nextWorkspaces = workspacesRef.current;
@@ -2662,12 +2663,37 @@ function WorkspaceApp({
     };
   }, [flushLocalDocsNow]);
 
+  useEffect(() => {
+    const report = (event: Event) => {
+      const { ok, ownerUid } = (event as CustomEvent<{ ok: boolean; ownerUid: string }>).detail;
+      if (!ok && ownerUid === getActiveVaultCacheOwner()) {
+        setSyncStatus('error');
+        setToastMessage('Device storage is full or unavailable. Keep this tab open and export your notes.');
+      }
+    };
+    window.addEventListener(LOCAL_VAULT_SAVE_EVENT, report);
+    return () => window.removeEventListener(LOCAL_VAULT_SAVE_EVENT, report);
+  }, []);
+
+  useEffect(() => {
+    const update = (event: Event) => {
+      const { ownerUid, id, baseRevision, revision } = (event as CustomEvent<{ownerUid: string; id: string; baseRevision: number; revision: number}>).detail;
+      if (ownerUid !== getActiveVaultCacheOwner()) return;
+      const apply = (docs: JotDocument[]) => docs.map(d => d.id === id && (d.revision ?? 0) === baseRevision ? { ...d, revision } : d);
+      latestDocumentsRef.current = apply(latestDocumentsRef.current);
+      setDocuments(apply);
+      saveDocsToLocalStorage(latestDocumentsRef.current, { immediate: true });
+    };
+    window.addEventListener(CLOUD_DOCUMENT_REVISION_EVENT, update);
+    return () => window.removeEventListener(CLOUD_DOCUMENT_REVISION_EVENT, update);
+  }, []);
+
   // Recover any uncommitted IndexedDB drafts/vault items (e.g., large pastes after localStorage quota limits)
   useEffect(() => {
-    if (!user?.id) return;
+    if (!user?.id && !isLocalGuestMode) return;
     let cancelled = false;
     (async () => {
-      const ownerUid = resolveSyncUserId(user.id);
+      const ownerUid = user?.id || 'local-guest-vault';
       const { vaultDocs, drafts } = await loadTempMemoryRecoveryFromIndexedDB(ownerUid);
       if (cancelled || (vaultDocs.length === 0 && drafts.length === 0)) return;
 
@@ -2731,7 +2757,7 @@ function WorkspaceApp({
     return () => {
       cancelled = true;
     };
-  }, [user?.id]);
+  }, [user?.id, isLocalGuestMode]);
 
   const handleToggleTheme = toggleTheme;
 
@@ -2873,13 +2899,13 @@ function WorkspaceApp({
       }
 
       // Promptly persist context choice to cloud user_app_state so quick reloads never lose it
-      if (isAuthenticatedSyncUser(activeUid)) {
+      if (canUseCloudStorage(activeUid)) {
         if (contextCloudSaveTimerRef.current !== null) {
           window.clearTimeout(contextCloudSaveTimerRef.current);
         }
         contextCloudSaveTimerRef.current = window.setTimeout(async () => {
           contextCloudSaveTimerRef.current = null;
-          if (!isAuthenticatedSyncUser(activeUid)) return;
+          if (!canUseCloudStorage(activeUid)) return;
           const payload = buildCurrentAppStatePayload({
             uiState: {
               isLeftPanelOpen,
@@ -3678,27 +3704,35 @@ function WorkspaceApp({
     void clearUserYjsSnapshots();
   };
 
+  const hydrateDeviceVault = () => {
+    const docs = getDocsFromLocalStorage();
+    const spaces = getWorkspacesFromLocalStorage();
+    latestDocumentsRef.current = docs;
+    setDocuments(docs);
+    const nextSpaces = spaces.length ? spaces : [{ id: 'ws-default-my-workspace', name: 'My Workspace', description: 'Local workspace', documentIds: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }];
+    workspacesRef.current = nextSpaces;
+    setWorkspaces(nextSpaces);
+    setCurrentDocId('');
+    setOpenTabDocIds([]);
+    setNotesComments(getCommentsFromLocalStorage());
+    setAttachments(getAttachmentsFromLocalStorage());
+    setSelectedSourceIds(getSelectedSourcesFromLocalStorage());
+    setQuickLinks(getQuickLinksFromLocalStorage());
+    setFlashcards(getFlashcardsFromLocalStorage());
+  };
+
   const reconcileAllWithSupabase = async (explicitUser?: UnisonUser | null) => {
     const targetUser = explicitUser ?? user;
-    const isTargetProCloud = Boolean(
-      targetUser &&
-        (isDeveloperAccount(targetUser.email) ||
-          isProGrantedAccount(targetUser.email) ||
-          userPlan === 'pro' ||
-          userPlan === 'team' ||
-          userPlan === 'developer' ||
-          localStorage.getItem('jot_user_plan') === 'pro' ||
-          localStorage.getItem('jot_user_plan') === 'team')
-    );
+    const isTargetProCloud = Boolean(targetUser && canUseCloudStorage(targetUser.id));
     // Free-plan accounts store notes in Local Folder Mode, not Supabase DB.
     if (!isTargetProCloud) return;
     const activeUid = resolveSyncUserId(targetUser?.id);
-    if (!isAuthenticatedSyncUser(activeUid)) return;
+    if (!canUseCloudStorage(activeUid)) return;
     if (isReconcilingRef.current) return;
     isReconcilingRef.current = true;
     const reconcileStartedAt = Date.now();
     try {
-      const { switchedOwner } = setActiveVaultCacheOwner(activeUid);
+      const { switchedOwner } = await setActiveVaultCacheOwner(activeUid);
       if (switchedOwner) {
         lastSavedContentRef.current = {};
         lastSavedWorkspaceRef.current = {};
@@ -3723,11 +3757,11 @@ function WorkspaceApp({
       const localCommentsForReconcile = switchedOwner ? [] : commentsRef.current;
 
       // 2-5. Reconcile Jottings, Workspaces, Comments & App State in parallel
-      const [docResult, wsResult, mergedComments, remoteAppState] = await Promise.all([
-        reconcileNotebooksWithSupabase(activeUid, localDocsForReconcile, {
+      const wsResult = await reconcileWorkspacesWithSupabase(activeUid, localWsForReconcile);
+      const [docResult, mergedComments, remoteAppState] = await Promise.all([
+        wsResult.remoteFetchOk ? reconcileNotebooksWithSupabase(activeUid, localDocsForReconcile, {
           dirtyDocIds: dirtyDocIdsRef.current,
-        }),
-        reconcileWorkspacesWithSupabase(activeUid, localWsForReconcile),
+        }) : Promise.resolve({ docs: localDocsForReconcile, confirmedSyncedIds: new Set<string>(), remoteFetchOk: false }),
         reconcileCommentsWithSupabase(activeUid, localCommentsForReconcile),
         fetchUserAppState(activeUid),
       ]);
@@ -3920,7 +3954,7 @@ function WorkspaceApp({
     } catch (err) {
       console.warn('Reconcile all with Supabase notice:', err);
       // Do not lock out auto-save or temp memory sync if initial reconcile threw on flaky network
-      if (isAuthenticatedSyncUser(activeUid)) {
+      if (canUseCloudStorage(activeUid)) {
         reconciledUserRef.current = activeUid;
       }
     } finally {
@@ -4013,7 +4047,15 @@ function WorkspaceApp({
           typeof window !== 'undefined' &&
           window.localStorage?.getItem(AUTH_CUTOVER_KEY) !== '1';
 
+        const restoreGuest = async () => {
+          const change = await setActiveVaultCacheOwner('local-guest-vault');
+          if (!isMounted) return;
+          if (change.switchedOwner) hydrateDeviceVault();
+          setIsLocalGuestMode(true);
+        };
         if (wantsExplicitLogout) {
+          setLocalGuestModeEnabled(false);
+          setIsLocalGuestMode(false);
           if (typeof window !== 'undefined' && window.localStorage) {
             window.localStorage.setItem(AUTH_CUTOVER_KEY, '1');
           }
@@ -4030,6 +4072,7 @@ function WorkspaceApp({
             setIsAuthLoading(false);
           }
         } else if (!supaReady) {
+          if (!userRef.current && isLocalGuestModeEnabled()) await restoreGuest();
           // Do not wipe cached local workspace or active edits if /api/supabase-config failed temporarily
           if (isMounted) {
             setIsAuthLoading(false);
@@ -4058,7 +4101,10 @@ function WorkspaceApp({
             const authUser = buildUserFromSession(session);
             await syncServerAuthCapabilities(session.access_token, authUser.email);
             if (!isMounted) return;
-            setActiveVaultCacheOwner(authUser.id);
+            const ownerChange = await setActiveVaultCacheOwner(authUser.id);
+            setLocalGuestModeEnabled(false);
+            setIsLocalGuestMode(false);
+            if (ownerChange.switchedOwner) hydrateDeviceVault();
             syncRememberedAndLegalMetadataFromSession(session, authUser, hasOAuthCallback);
             setUser(authUser);
             localStorage.setItem('current_unison_user', JSON.stringify(authUser));
@@ -4071,12 +4117,12 @@ function WorkspaceApp({
             }
             const inGuestVault = isLocalGuestModeEnabled();
             if (inGuestVault) {
-              setActiveVaultCacheOwner('local-guest-vault');
+              await restoreGuest();
             } else {
               const hasPendingDirtyEdits =
                 dirtyDocIdsRef.current.size > 0 || getPendingDirtyDocIds().size > 0;
               if (!hasPendingDirtyEdits || needsOneTimeCutover) {
-                clearUserVaultLocalStorage();
+                await clearUserVaultLocalStorage();
                 if (isMounted) {
                   resetInMemoryWorkspaceState();
                 }
@@ -4090,11 +4136,12 @@ function WorkspaceApp({
         }
 
         if (!isMounted) return;
-        const res = supabase.auth.onAuthStateChange((event: string, session: any) => {
+        const res = supabase.auth.onAuthStateChange(async (event: string, session: any) => {
           if (!isMounted) return;
           if (event === 'SIGNED_OUT') {
+            if (isLocalGuestModeEnabled() && !userRef.current) return;
             clearServerAuthCapabilities();
-            clearUserVaultLocalStorage();
+            await clearUserVaultLocalStorage();
             resetInMemoryWorkspaceState();
             setUser(null);
             setIsAuthLoading(false);
@@ -4114,14 +4161,17 @@ function WorkspaceApp({
             return;
           }
           const authUser = buildUserFromSession(session);
-          void syncServerAuthCapabilities(session.access_token, authUser.email).then(() => {
+          void syncServerAuthCapabilities(session.access_token, authUser.email).then(async () => {
             if (!isMounted) return;
             if (userRef.current?.id === authUser.id && reconciledUserRef.current === authUser.id) {
               localStorage.setItem('current_unison_user', JSON.stringify(authUser));
               setIsAuthLoading(false);
               return;
             }
-            setActiveVaultCacheOwner(authUser.id);
+            const ownerChange = await setActiveVaultCacheOwner(authUser.id);
+            setLocalGuestModeEnabled(false);
+            setIsLocalGuestMode(false);
+            if (ownerChange.switchedOwner) hydrateDeviceVault();
             syncRememberedAndLegalMetadataFromSession(session, authUser, hasOAuthCallback && event === 'SIGNED_IN');
             setUser((prev) => (prev?.id === authUser.id && prev?.email === authUser.email ? prev : authUser));
             localStorage.setItem('current_unison_user', JSON.stringify(authUser));
@@ -4328,7 +4378,7 @@ function WorkspaceApp({
       } catch {}
     }
 
-    if (!user || !isAuthenticatedSyncUser(syncUserId)) {
+    if (!user || !canUseCloudStorage(syncUserId)) {
       return () => {
         if (bc) bc.close();
         docSyncBroadcastChannelRef.current = null;
@@ -4810,7 +4860,7 @@ function WorkspaceApp({
   const flushDirtyDocsToCloud = React.useCallback(async () => {
     const activeUser = userRef.current;
     const activeUid = resolveSyncUserId(activeUser?.id);
-    if (!activeUser || !isAuthenticatedSyncUser(activeUid)) return;
+    if (!activeUser || !canUseCloudStorage(activeUid)) return;
     if (isReconcilingRef.current) {
       pendingCloudDocFlushRef.current = true;
       return;
@@ -4878,6 +4928,7 @@ function WorkspaceApp({
               batch.map((item) => item.doc)
             )
           );
+          if (getActiveVaultCacheOwner() !== activeUid) return;
           if (succeededIds.size > 0) {
             removeOfflineActionsByTargets(
               Array.from(succeededIds).map((id) => ({ domain: 'doc', key: id }))
@@ -4931,11 +4982,11 @@ function WorkspaceApp({
       setOfflineQueueLength(getOfflineQueue().length);
       if (hadError) {
         setSyncStatus(!navigator.onLine ? 'offline' : 'error');
-        if (navigator.onLine && !cloudRetryTimerRef.current) {
+        if (navigator.onLine && !cloudRetryTimerRef.current && getLastCloudSyncIssue()?.kind !== 'conflict') {
           cloudRetryTimerRef.current = setTimeout(() => {
             cloudRetryTimerRef.current = null;
             void flushDirtyDocsToCloudRef.current?.();
-          }, 4000);
+          }, 15000);
         }
       } else {
         setSyncStatus('saved');
@@ -4956,7 +5007,7 @@ function WorkspaceApp({
   flushDirtyDocsToCloudRef.current = flushDirtyDocsToCloud;
 
   useEffect(() => {
-    if (!user || !isAuthenticatedSyncUser(syncUserId)) return;
+    if (!user || !canUseCloudStorage(syncUserId)) return;
 
     let hasDirty = false;
     for (const d of documents) {
@@ -5148,9 +5199,9 @@ function WorkspaceApp({
       }
     } else {
       const validDocs = documentsRef.current.filter((d) => isValidPersistentDocId(d?.id));
-      const [docIds, wsIds, appOk] = await Promise.all([
-        saveUserNotebooksBatch(syncUserId, validDocs),
-        saveUserWorkspacesBatch(syncUserId, workspacesRef.current),
+      const wsIds = await saveUserWorkspacesBatch(syncUserId, workspacesRef.current);
+      const [docIds, appOk] = await Promise.all([
+        wsIds.length === workspacesRef.current.length ? saveUserNotebooksBatch(syncUserId, validDocs) : Promise.resolve([] as string[]),
         saveUserAppState(syncUserId, buildCurrentAppStatePayload()),
       ]);
       const appSatisfied = appOk || isCloudTableMissing('user_app_state');
@@ -5254,10 +5305,13 @@ function WorkspaceApp({
   };
 
   const handleSignOut = async () => {
+    flushLocalDocsNow();
+    try { await waitForLocalVaultCommit(); await signOut(); } catch {
+      setToastMessage("Unable to close the device vault safely. Export your notes and try again.");
+      return;
+    }
     setLocalGuestModeEnabled(false);
     setIsLocalGuestMode(false);
-    await signOut();
-    clearUserVaultLocalStorage();
     resetInMemoryWorkspaceState();
     setUser(null);
     setUnauthScreen('landing');
@@ -5449,7 +5503,7 @@ function WorkspaceApp({
         return { ...prev, [tabId]: savedNode };
       });
 
-      const treeKey = getRealtimeTreeStorageKey(isAuthenticatedSyncUser(syncUserId) ? syncUserId : null);
+      const treeKey = getRealtimeTreeStorageKey(isAuthenticatedSyncUser(user?.id) ? user?.id : null);
       try {
         const raw = localStorage.getItem(treeKey);
         if (raw) {
@@ -5476,7 +5530,7 @@ function WorkspaceApp({
         }
       } catch {}
 
-      if (savedNode && isAuthenticatedSyncUser(syncUserId)) {
+      if (savedNode && canUseCloudStorage(syncUserId)) {
         const record = {
           id: savedNode.id,
           workspaceId: savedNode.workspaceId,
@@ -5846,11 +5900,17 @@ function WorkspaceApp({
 
   const permanentlyDeleteDocuments = async (docIds: string[]) => {
     if (!docIds || docIds.length === 0) return;
-    let remainingActiveDocs: JotDocument[] = [];
-
+    const requestedIds = [...docIds];
+    const confirmedIds: string[] = [];
+    for (const id of requestedIds) {
+      const doc = latestDocumentsRef.current.find(d => d.id === id);
+      if (await deleteUserNotebook(getActiveVaultCacheOwner() || syncUserId, id, doc?.revision ?? 0)) confirmedIds.push(id);
+    }
+    docIds = confirmedIds;
+    if (confirmedIds.length !== requestedIds.length) setToastMessage('Some notes could not be safely deleted. They remain in Trash.');
+    if (docIds.length === 0) return;
     setDocuments((prev) => {
       const nextAll = prev.filter((d) => !docIds.includes(d.id));
-      remainingActiveDocs = nextAll.filter((d) => !d.isDeleted);
       saveDocsToLocalStorage(nextAll);
       return nextAll;
     });
@@ -5877,13 +5937,8 @@ function WorkspaceApp({
       setCurrentDocId(remainingOpen[remainingOpen.length - 1] || '');
     }
 
-    for (const id of docIds) {
-      delete lastSavedContentRef.current[id];
-      const ok = await deleteUserNotebook(syncUserId, id);
-      if (!ok) {
-        enqueueOfflineAction({ type: 'DELETE_DOC', userId: syncUserId, entityId: id });
-      }
-    }
+    for (const id of docIds) delete lastSavedContentRef.current[id];
+    removeOfflineActionsByTargets(docIds.map(id => ({ domain: 'doc', key: id })));
     setOfflineQueueLength(getOfflineQueue().length);
   };
 
@@ -6074,12 +6129,7 @@ function WorkspaceApp({
       return;
     }
 
-    if (isProCloudMode && !isDev && !isProGrantedAccount(user?.email) && userPlan === 'free' && activeDocuments.length >= 5) {
-      setToastMessage('Free cloud tier is limited to 5 active documents. Upgrade to Pro (₹799/mo) or Team (₹1,599/mo) for unlimited cloud documents.');
-      setTimeout(() => setToastMessage(null), 4000);
-      setIsPlanModalOpen(true);
-      return;
-    }
+
     const defaultTitle = 'Untitled jotting';
     const chosenWsId = targetWorkspaceId || activeWorkspaceId || 'ws-default-my-workspace';
     const newId = `doc-${Date.now()}`;
@@ -6167,7 +6217,7 @@ function WorkspaceApp({
     const activeCap = getPlanStorageLimitBytes(userPlan, user?.email);
     const currentBytes = storageUsedBytes;
 
-    if (!isDev && currentBytes >= activeCap) {
+    if (isProCloudMode && !isDev && currentBytes >= activeCap) {
       setToastMessage(
         `Storage limit reached (${formatBytesCompact(currentBytes)} / ${formatBytesCompact(activeCap)}). Clean up files or upgrade your plan to expand space.`
       );
@@ -6980,7 +7030,7 @@ function WorkspaceApp({
         setIsConfigNoticeDismissed(false);
         setToastMessage('Cloud connection restored! Resuming sync...');
         setTimeout(() => setToastMessage(null), 3000);
-        if (user && isAuthenticatedSyncUser(syncUserId)) {
+        if (user && canUseCloudStorage(syncUserId)) {
           handleManualSync();
         }
       } else {
@@ -7030,9 +7080,14 @@ function WorkspaceApp({
 
     const supaReady = await ensureSupabaseInitialized();
     const validDocs = latestDocumentsRef.current.filter((d) => isValidPersistentDocId(d?.id));
-    if (!supaReady || !isAuthenticatedSyncUser(syncUserId)) {
+    if (!supaReady || !canUseCloudStorage(syncUserId)) {
+      try { await waitForLocalVaultCommit(); } catch {
+        setSyncStatus('error');
+        setToastMessage('Local save failed. Export your notes before closing.');
+        return;
+      }
       setSyncStatus('saved');
-      setToastMessage('Saved locally to browser & IndexedDB!');
+      setToastMessage('Saved to device vault!');
       setTimeout(() => setToastMessage(null), 2600);
       return;
     }
@@ -7041,9 +7096,9 @@ function WorkspaceApp({
     resetCloudSchemaCaches();
     await flushOfflineSyncQueue(syncUserId);
     const appStatePayload = buildCurrentAppStatePayload();
-    const [syncedDocIds, syncedWsIds, appSaved] = await Promise.all([
-      saveUserNotebooksBatch(syncUserId, validDocs),
-      saveUserWorkspacesBatch(syncUserId, workspacesRef.current),
+    const syncedWsIds = await saveUserWorkspacesBatch(syncUserId, workspacesRef.current);
+    const [syncedDocIds, appSaved] = await Promise.all([
+      syncedWsIds.length === workspacesRef.current.length ? saveUserNotebooksBatch(syncUserId, validDocs) : Promise.resolve([] as string[]),
       saveUserAppState(syncUserId, appStatePayload),
     ]);
 
@@ -7587,10 +7642,10 @@ function WorkspaceApp({
   };
 
   const refreshUsageSummary = React.useCallback(async () => {
-    if (!user) return;
+    if (!user || !isProCloudMode) { setUsageSummary(null); return; }
     const summary = await fetchUsageSummary();
     if (summary) setUsageSummary(summary);
-  }, [user?.id]);
+  }, [user?.id, isProCloudMode]);
 
   useEffect(() => {
     refreshUsageSummary();
@@ -7657,13 +7712,12 @@ function WorkspaceApp({
 
   // Load logged-in user's personal profile & live posts (and apply any pending sign-up handle/name)
   useEffect(() => {
-    if (!user?.id) {
+    if (!user?.id || !isProCloudMode) {
       setMyProfile(null);
       setMyLiveWorkspaces([]);
       setMyLiveJottings([]);
       return;
     }
-    setLocalGuestModeEnabled(false);
     let cancelled = false;
     (async () => {
       const pending = consumePendingProfileSetup();
@@ -7683,7 +7737,7 @@ function WorkspaceApp({
     return () => {
       cancelled = true;
     };
-  }, [user?.id, userPlan]);
+  }, [user?.id, isProCloudMode]);
 
   // Keep Pro users' live-published workspaces and live-published jottings automatically in sync as they edit
   useEffect(() => {
@@ -7787,7 +7841,7 @@ function WorkspaceApp({
 
   const activeConfigNotice = !isConfigNoticeDismissed ? supabaseConfigIssue : null;
 
-  if (!user) {
+  if (!user && !isLocalGuestMode) {
     if (unauthScreen === 'landing') {
       return (
         <>
@@ -7812,6 +7866,9 @@ function WorkspaceApp({
             }
           >
             <PublicLandingPage
+              onGuest={() => handleEnterLocalGuestMode().catch(() => {
+                window.alert('Could not open your local vault. Check browser storage permissions and available space.');
+              })}
               onGetStarted={(mode, tierHint) => {
                 setAuthInitialMode(mode);
                 setAuthTierHint(tierHint);
@@ -8573,7 +8630,7 @@ function WorkspaceApp({
   return (
     <div
       data-morph-stage={isMorphDissolving ? 'source' : isMorphStaged || morphRevealActive ? 'destination' : undefined}
-      className={`h-[100dvh] w-full flex flex-col font-sans overflow-hidden select-none bg-black text-white relative ${
+      className={`jot-workspace h-[100dvh] w-full flex flex-col font-sans overflow-hidden select-none bg-black text-white relative ${
         isMorphDissolving
           ? 'morph-stage-dissolve'
           : isMorphStaged
@@ -8643,7 +8700,7 @@ function WorkspaceApp({
           transition={{ duration: 0.2, ease: 'easeInOut' }}
           className={
             isMobileViewport
-              ? `fixed inset-y-0 left-0 z-[90] max-w-[86vw] h-full bg-[#0c0d12] border-r border-neutral-800/80 shadow-2xl flex flex-col overflow-hidden ${
+              ? `jot-drawer fixed inset-y-0 left-0 z-[90] max-w-[86vw] h-full bg-[#0c0d12] border-r border-neutral-800/80 shadow-2xl flex flex-col overflow-hidden ${
                   isLeftPanelOpen ? 'pointer-events-auto' : 'pointer-events-none'
                 }`
               : 'shrink-0 overflow-hidden h-full z-20 bg-[#0c0d12] border-r border-neutral-800/80 relative flex flex-col'
@@ -8801,6 +8858,19 @@ function WorkspaceApp({
         {/* Center Workspace Column (Tab Bar + Editor Canvas) */}
         <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden bg-slate-100 dark:bg-black relative">
           {/* Top of Middle Section: Document Tab Bar */}
+          {conflicts.length > 0 && canUseCloudStorage(syncUserId) && (() => {
+            const local = documents.find(d => conflicts.includes(d.id));
+            if (!local) return null;
+            return reviewConflict ? <SyncConflict key={syncUserId+local.id} owner={syncUserId} local={local}
+              dismiss={() => setReviewConflict(false)}
+              resolve={choice => {
+                if (getActiveVaultCacheOwner() !== syncUserId) return;
+                removeOfflineActionsByTargets([{ domain: 'doc', key: local.id }]);
+                commitDocumentMutation(local.id, () => choice, { flushNow: true });
+                setConflicts(list => list.filter(id => id !== local.id));
+                setReviewConflict(false);
+              }} /> : <button className="bg-amber-100 py-2 text-sm text-amber-950" onClick={() => setReviewConflict(true)}>Review sync conflict · {local.title}</button>;
+          })()}
           <DocumentTabBar
             openTabDocIds={openTabDocIds}
             activeTabDocId={currentDocId}
@@ -9303,7 +9373,7 @@ function WorkspaceApp({
               transition={{ type: 'spring', damping: 28, stiffness: 280 }}
               className={
                 isMobileViewport
-                  ? 'fixed inset-y-0 right-0 z-[90] w-[min(92vw,380px)] h-full bg-white dark:bg-black border-l border-slate-200 dark:border-neutral-800/80 shadow-2xl overflow-hidden'
+                  ? 'jot-drawer fixed inset-y-0 right-0 z-[90] w-[min(92vw,380px)] h-full bg-white dark:bg-black border-l border-slate-200 dark:border-neutral-800/80 shadow-2xl overflow-hidden'
                   : 'shrink-0 overflow-hidden h-full z-20 bg-white dark:bg-black border-l border-slate-200 dark:border-neutral-800/80'
               }
             >
@@ -9872,7 +9942,7 @@ function WorkspaceApp({
                   Plans &amp; Space Allocation
                 </h3>
                 <p className="text-xs text-neutral-500 mt-1 max-w-2xl leading-relaxed">
-                  Start free with 5 documents per month and 5 MB storage, or expand to Pro or Team for unlimited vaults and dedicated storage capacity.
+                  Free notes stay on your device. Pro and Team include dedicated cloud storage and sync.
                 </p>
               </div>
               <button
@@ -9908,32 +9978,42 @@ function WorkspaceApp({
                   <ul className="space-y-2.5 text-xs text-neutral-400 pt-2 border-t border-white/[0.06]">
                     <li className="flex items-center gap-2">
                       <Check className="w-3.5 h-3.5 text-neutral-300 shrink-0" />
-                      <span>Up to 5 documents per month</span>
+                      <span>Local documents (device capacity)</span>
                     </li>
                     <li className="flex items-center gap-2">
                       <Check className="w-3.5 h-3.5 text-neutral-300 shrink-0" />
-                      <span>5 MB Supabase storage limit</span>
+                      <span>No cloud storage</span>
                     </li>
                     <li className="flex items-center gap-2">
                       <Check className="w-3.5 h-3.5 text-neutral-300 shrink-0" />
-                      <span>1 workspace &amp; CSV/JSON exports</span>
+                      <span>Local workspaces &amp; CSV/JSON exports</span>
                     </li>
                   </ul>
                 </div>
                 <button
                   type="button"
                   onClick={async () => {
-                    handleSelectPlan('free');
                     try {
                       const headers = await getSupabaseAuthHeaders();
-                      await fetch('/api/profile', {
+                      if (userPlan === 'pro' || userPlan === 'team') {
+                        if (!window.confirm('Cancel your subscription at the end of this billing cycle?')) return;
+                        const cancel = await fetch('/api/billing/cancel', {method:'POST', headers});
+                        if (cancel.ok) { setIsPlanModalOpen(false); setToastMessage('Cancellation scheduled for the end of the billing cycle.'); return; }
+                        if (cancel.status !== 404 && cancel.status !== 503) throw new Error('Cancellation failed');
+                      }
+                      const response = await fetch('/api/profile', {
                         method: 'PATCH',
                         headers: { 'Content-Type': 'application/json', ...headers },
                         body: JSON.stringify({ plan_tier: 'free' }),
                       });
-                    } catch {}
+                      if (!response.ok) throw new Error('Plan change failed');
+                      const { data: { session } } = await supabase.auth.getSession();
+                      const caps = await syncServerAuthCapabilities(session?.access_token, user?.email);
+                      if (caps.cloudPlan !== 'free') throw new Error('Your account still has a paid grant');
+                      handleSelectPlan('free');
+                    } catch { setToastMessage('Could not change plan. Your existing plan is unchanged.'); return; }
                     setIsPlanModalOpen(false);
-                    setToastMessage('Active plan: Free (5 items/month · 5 MB space)');
+                    setToastMessage('Active plan: Free (device storage only)');
                     setTimeout(() => setToastMessage(null), 2600);
                   }}
                   className="w-full py-2.5 rounded-lg border border-white/[0.1] hover:bg-white/[0.05] text-neutral-200 text-xs font-medium transition-colors cursor-pointer"
@@ -9988,13 +10068,13 @@ function WorkspaceApp({
                       setToastMessage('Active plan: Pro');
                     } else {
                       setIsPlanModalOpen(false);
-                      setToastMessage('Pro upgrade requires verified billing activation on your account.');
+                      void startCheckout('pro');
                     }
                     setTimeout(() => setToastMessage(null), 2800);
                   }}
                   className="w-full py-2.5 rounded-lg bg-white hover:bg-neutral-200 text-neutral-950 text-xs font-medium transition-colors cursor-pointer"
                 >
-                  {userPlan === 'pro' ? 'Current plan' : 'Upgrade to Pro'}
+                  {userPlan === 'pro' ? 'Current plan' : 'Subscribe to Pro · 12 months'}
                 </button>
               </div>
 
@@ -10044,7 +10124,7 @@ function WorkspaceApp({
                       setToastMessage('Active plan: Developer / Team');
                     } else {
                       setIsPlanModalOpen(false);
-                      setToastMessage('Team upgrade requires verified organization billing activation.');
+                      void startCheckout('team');
                     }
                     setTimeout(() => setToastMessage(null), 2800);
                   }}
@@ -10052,7 +10132,7 @@ function WorkspaceApp({
                 >
                   {userPlan === 'team' || userPlan === 'developer'
                     ? 'Current plan'
-                    : 'Upgrade to Team'}
+                    : 'Subscribe to Team · 12 months'}
                 </button>
               </div>
             </div>
@@ -10496,7 +10576,6 @@ function WorkspaceApp({
             }}
             onAccountDeleted={async () => {
               await signOut();
-              clearUserVaultLocalStorage();
               resetInMemoryWorkspaceState();
               setLegalPortalDocId(null);
               setUser(null);
@@ -10660,7 +10739,6 @@ function ReadingModeGate({
         if (!active) return;
         if (session?.user) {
           const authUser = toUser(session.user);
-          setActiveVaultCacheOwner(authUser.id);
           setViewerUser(authUser);
         } else {
           setViewerUser(null);
@@ -10675,7 +10753,6 @@ function ReadingModeGate({
             setViewerUser(null);
           } else {
             const authUser = toUser(session.user);
-            setActiveVaultCacheOwner(authUser.id);
             setViewerUser(authUser);
           }
           setCheckingAuth(false);
@@ -10784,7 +10861,7 @@ function ReadingModeGate({
               setPendingRemixDoc(null);
             }}
             onLoginSuccess={async (loggedUser) => {
-              setActiveVaultCacheOwner(loggedUser.id);
+              await setActiveVaultCacheOwner(loggedUser.id);
               setViewerUser(loggedUser);
               setIsAuthModalOpen(false);
               if (pendingRemixDoc) {

@@ -1,6 +1,10 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import App from './App.tsx';
+import { lazy, Suspense } from 'react';
+import { toolFor } from './lib/publicTools';
+const App = lazy(() => import('./App.tsx'));
+const PublicTool = lazy(() => import('./components/PublicTool'));
+const tool = toolFor(window.location.pathname);
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ThemeProvider } from './context/ThemeContext';
 import './index.css';
@@ -19,7 +23,9 @@ if (rootElement) {
     <StrictMode>
       <ThemeProvider>
         <ErrorBoundary fallbackTitle="Workspace Initialization Error">
-          <App />
+          <Suspense fallback={<p role="status">Opening Jottings…</p>}>
+            {tool ? <PublicTool tool={tool}/> : <App />}
+          </Suspense>
         </ErrorBoundary>
       </ThemeProvider>
     </StrictMode>,

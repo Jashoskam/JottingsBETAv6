@@ -1981,3 +1981,21 @@ html[data-workspace-theme][data-workspace-radius="soft"] :where(.rounded-2xl) {
     animation: none !important;
   }
 }
+
+/* Keep phone controls outside the camera and home-indicator areas. */
+.jot-workspace, .jot-drawer, .jot-public-tool {
+  padding-top: env(safe-area-inset-top);
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+.jot-drawer, .jot-public-tool { padding-bottom: env(safe-area-inset-bottom); }
+@media (max-width: 767px) {
+  :where(input, textarea, select):not([type="checkbox"], [type="radio"], [type="range"]) {
+    font-size: max(16px, 1em);
+  }
+  .jot-workspace [contenteditable="true"] {
+    scroll-margin-block: 64px 96px;
+    overflow-wrap: anywhere;
+  }
+  .jot-workspace [data-topbar] button { touch-action: manipulation; }
+  .jot-public-tool article, .jot-public-tool section { overflow-wrap: anywhere; }
+}
